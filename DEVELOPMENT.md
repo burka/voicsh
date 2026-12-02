@@ -117,7 +117,11 @@ cargo test                                         # the gate (full)
 cargo test --lib --no-default-features             # fast guard, skips whisper-rs and ONNX Runtime
 ```
 
-Integration tests that need a real model file skip when none is installed.
+Real-model whisper tests load only a fast model (`FAST_WHISPER_MODELS` in `src/stt/test_models.rs`), once per test process, and skip with a banner when none is installed. Install one to run them:
+
+```bash
+cargo run -- models install tiny.en
+```
 
 ### Mocking Pattern
 
