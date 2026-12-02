@@ -583,6 +583,75 @@ mod tests {
         }
     }
 
+    /// Upper bound that only turns a hung pipeline into a test failure. Passing
+    /// tests return as soon as the result event arrives, far below it.
+    const RESULT_WATCHDOG: Duration = Duration::from_secs(60);
+
+    /// Waits for the sink's result, then stops the pipeline to join its threads.
+    ///
+    /// A finite source ends on its own: once it is exhausted the channels
+    /// cascade-close and the sink sends its result. Panics if that never happens.
+    fn await_result(mut handle: PipelineHandle) -> Option<String> {
+        let result_rx = handle
+            .result_rx
+            .take()
+            .expect("pipeline has a result channel");
+        let result = result_rx
+            .recv_timeout(RESULT_WATCHDOG)
+            .unwrap_or_else(|e| panic!("pipeline hung: no sink result ({e})"));
+        assert_eq!(handle.stop(), None, "the result was already taken");
+        result
+    }
+
+    /// Live source that signals once every frame of its sequence is delivered.
+    ///
+    /// A live source never ends on its own, so the test needs this event to know
+    /// when to stop the pipeline.
+    struct SignalWhenDrained {
+        inner: MockAudioSource,
+        reads_left: u32,
+        drained_tx: Option<Sender<()>>,
+    }
+
+    impl SignalWhenDrained {
+        /// `reads` is the number of reads in `inner`'s frame sequence.
+        fn new(inner: MockAudioSource, reads: u32) -> (Self, crossbeam_channel::Receiver<()>) {
+            let (drained_tx, drained_rx) = bounded(1);
+            let source = Self {
+                inner,
+                reads_left: reads,
+                drained_tx: Some(drained_tx),
+            };
+            (source, drained_rx)
+        }
+    }
+
+    impl crate::audio::recorder::AudioSource for SignalWhenDrained {
+        fn start(&mut self) -> Result<()> {
+            self.inner.start()
+        }
+
+        fn stop(&mut self) -> Result<()> {
+            self.inner.stop()
+        }
+
+        fn is_finite(&self) -> bool {
+            self.inner.is_finite()
+        }
+
+        fn read_samples(&mut self) -> Result<Vec<i16>> {
+            // The audio thread delivers each frame before its next read, so the
+            // first read past the sequence means every frame was delivered.
+            if self.reads_left == 0
+                && let Some(tx) = self.drained_tx.take()
+            {
+                tx.send(()).expect("test waits for the drained signal");
+            }
+            self.reads_left = self.reads_left.saturating_sub(1);
+            self.inner.read_samples()
+        }
+    }
+
     fn frame(sequence: u64) -> AudioFrame {
         AudioFrame::new(vec![0; 4], Instant::now(), sequence)
     }
@@ -884,11 +953,9 @@ mod tests {
         let handle = pipeline.start(audio_source, transcriber, sink).unwrap();
         assert!(handle.is_running());
 
-        // Let all frames flow (the audio thread paces them). VAD and chunker
-        // run on stream time, so the injected clock needs no advancing.
-        thread::sleep(Duration::from_millis(800));
-
-        let result = handle.stop();
+        // VAD and chunker run on stream time, so the injected clock needs no
+        // advancing; the finite source ends the run on its own.
+        let result = await_result(handle);
         assert_eq!(result, Some("hello".to_string()));
     }
 
@@ -930,11 +997,7 @@ mod tests {
         let handle = pipeline.start(audio_source, transcriber, sink).unwrap();
         assert!(handle.is_running());
 
-        // Let all frames flow (the audio thread paces them). VAD and chunker
-        // run on stream time, so the injected clock needs no advancing.
-        thread::sleep(Duration::from_millis(800));
-
-        let result = handle.stop();
+        let result = await_result(handle);
         assert_eq!(result, Some("hello".to_string()));
     }
 
@@ -958,10 +1021,9 @@ mod tests {
         let handle = pipeline.start(audio_source, transcriber, sink).unwrap();
         assert!(handle.is_running());
 
-        // 10 errors × 16ms poll = ~160ms; give extra margin
-        thread::sleep(Duration::from_millis(300));
-
-        let result = handle.stop();
+        // The audio loop exiting closes the channels, so the result arrives
+        // without stop(); a loop that never gave up would trip the watchdog.
+        let result = await_result(handle);
         assert!(
             result.is_none(),
             "Persistent read errors should produce no transcription"
@@ -1003,14 +1065,11 @@ mod tests {
         // stop() must return within the 1s deadline + margin.
         let running = Arc::new(AtomicBool::new(true));
 
-        let stuck_running = running.clone();
-        let stuck_handle = thread::spawn(move || {
-            // Block until running is false, then keep blocking to simulate a stuck thread
-            while stuck_running.load(Ordering::SeqCst) {
-                thread::sleep(Duration::from_millis(10));
+        // Ignores the running flag and never finishes; it dies with the process.
+        let stuck_handle = thread::spawn(|| {
+            loop {
+                thread::park();
             }
-            // Simulate being stuck even after running=false
-            thread::park();
         });
 
         let handle = PipelineHandle {
@@ -1101,11 +1160,7 @@ mod tests {
 
         let handle = pipeline.start(audio_source, transcriber, sink).unwrap();
 
-        // Let frames flow and source exhaust
-        thread::sleep(Duration::from_millis(100));
-        thread::sleep(Duration::from_millis(100));
-
-        let result = handle.stop();
+        let result = await_result(handle);
         assert_eq!(
             result, None,
             "Quiet-only audio should produce no transcription"
@@ -1149,11 +1204,7 @@ mod tests {
             let handle = pipeline.start(audio_source, transcriber, sink).unwrap();
             assert!(handle.is_running());
 
-            // Let all frames flow (the audio thread paces them). VAD and chunker
-            // run on stream time, so the injected clock needs no advancing.
-            thread::sleep(Duration::from_millis(800));
-
-            let result = handle.stop();
+            let result = await_result(handle);
             assert_eq!(
                 result,
                 Some("verbose".to_string()),
@@ -1214,11 +1265,7 @@ mod tests {
             .unwrap();
         assert!(handle.is_running());
 
-        // Let all frames flow (the audio thread paces them). VAD and chunker
-        // run on stream time, so the injected clock needs no advancing.
-        thread::sleep(Duration::from_millis(800));
-
-        let result = handle.stop();
+        let result = await_result(handle);
         assert_eq!(
             result,
             Some(".".to_string()),
@@ -1265,11 +1312,7 @@ mod tests {
             .unwrap();
         assert!(handle.is_running());
 
-        // Let all frames flow (the audio thread paces them). VAD and chunker
-        // run on stream time, so the injected clock needs no advancing.
-        thread::sleep(Duration::from_millis(800));
-
-        let result = handle.stop();
+        let result = await_result(handle);
         assert_eq!(
             result,
             Some("hello world".to_string()),
@@ -1313,22 +1356,26 @@ mod tests {
             count: 15,
         };
 
-        let audio_source = Box::new(
+        let reads = empty_phase.count + loud_phase.count + quiet_phase.count;
+        let (audio_source, drained_rx) = SignalWhenDrained::new(
             MockAudioSource::new()
                 .as_live_source()
                 .with_frame_sequence(vec![empty_phase, loud_phase, quiet_phase]),
+            reads,
         );
 
         let transcriber = Arc::new(MockTranscriber::new("test-model").with_response("live audio"));
         let sink = Box::new(CollectorSink::new());
 
-        let handle = pipeline.start(audio_source, transcriber, sink).unwrap();
+        let handle = pipeline
+            .start(Box::new(audio_source), transcriber, sink)
+            .unwrap();
         assert!(handle.is_running());
 
-        // Let all frames flow (the audio thread paces them). VAD and chunker
-        // run on stream time, so the injected clock needs no advancing.
-        thread::sleep(Duration::from_millis(800));
-
+        // A live source never ends on its own: stop once every frame is in.
+        drained_rx
+            .recv_timeout(RESULT_WATCHDOG)
+            .expect("pipeline hung: live source was never drained");
         let result = handle.stop();
         assert_eq!(
             result,
@@ -1388,11 +1435,7 @@ mod tests {
             )
             .expect("Pipeline start failed");
 
-        // The WAV is ~3.5s. Pipeline polls at ~60Hz, so audio drains in < 1s.
-        // Give extra time for VAD silence detection + transcription.
-        thread::sleep(Duration::from_secs(3));
-
-        handle.stop()
+        await_result(handle)
     }
 
     /// Pipeline end-to-end with mock transcriber.
@@ -1423,55 +1466,29 @@ mod tests {
 
     /// Pipeline end-to-end with real Whisper model.
     /// Validates actual transcription works — catches CUDA/GPU runtime failures.
-    /// Skips with a warning when no model is installed.
-    ///
-    /// Uses a longer wait than mock tests because Whisper inference in debug
-    /// builds can take 20-30s.
+    /// Skips with a banner when no fast model is installed
+    /// (see `crate::stt::test_models`).
     #[cfg(feature = "whisper")]
     #[test]
     fn test_pipeline_wav_real_transcriber() {
+        use crate::stt::test_models::{fast_whisper_model, language_for_model};
         use crate::stt::whisper::{WhisperConfig, WhisperTranscriber};
 
-        let Some(model_path) = find_any_model() else {
+        let Some(model_path) = fast_whisper_model() else {
             return;
         };
-        let language = if model_path.to_string_lossy().contains(".en") {
-            "en"
-        } else {
-            crate::defaults::AUTO_LANGUAGE
-        };
-
         let config = WhisperConfig {
+            language: language_for_model(&model_path).to_string(),
             model_path,
-            language: language.to_string(),
             threads: Some(4),
             use_gpu: true,
-            idle_unload_after: Some(std::time::Duration::from_secs(300)),
+            idle_unload_after: None,
         };
 
         let transcriber: Arc<dyn Transcriber> =
             Arc::new(WhisperTranscriber::new(config).expect("Failed to load Whisper model"));
 
-        let pipeline = Pipeline::new(pipe_config());
-        let mut handle = pipeline
-            .start(
-                wav_audio_source(),
-                transcriber,
-                Box::new(CollectorSink::new()),
-            )
-            .expect("Pipeline start failed");
-
-        // Real Whisper in debug builds can take 30-60s for a ~3.5s WAV,
-        // especially when running in parallel with other tests.
-        // Wait for the result to appear on the channel *before* signaling
-        // shutdown, so the transcriber has time to finish.
-        let result = handle
-            .result_rx
-            .take()
-            .and_then(|rx| rx.recv_timeout(Duration::from_secs(60)).ok().flatten());
-
-        // Now stop the pipeline (result already consumed, stop just cleans up threads)
-        let _ = handle.stop();
+        let result = run_pipeline_with_wav(transcriber);
 
         assert!(
             result.is_some(),
@@ -1488,49 +1505,5 @@ mod tests {
                 text
             );
         }
-    }
-
-    /// Model candidates ordered by preference for English tests.
-    #[cfg(feature = "whisper")]
-    const MODEL_CANDIDATES: &[&str] = &[
-        "base.en",
-        "small.en",
-        "tiny.en",
-        "medium.en",
-        "base",
-        "small",
-        "tiny",
-        "medium",
-        "large-v3-turbo",
-    ];
-
-    #[cfg(feature = "whisper")]
-    fn find_any_model() -> Option<std::path::PathBuf> {
-        for name in MODEL_CANDIDATES {
-            let filename = format!("ggml-{}.bin", name);
-            if let Ok(home) = std::env::var("HOME") {
-                let path = std::path::PathBuf::from(home)
-                    .join(".cache/voicsh/models")
-                    .join(&filename);
-                if path.exists() {
-                    return Some(path);
-                }
-            }
-            let local = std::path::PathBuf::from("models").join(&filename);
-            if local.exists() {
-                return Some(local);
-            }
-        }
-        eprintln!();
-        eprintln!("  ╔══════════════════════════════════════════════════════════════╗");
-        eprintln!("  ║  WARNING: NO WHISPER MODEL FOUND — SKIPPING TEST            ║");
-        eprintln!("  ║                                                              ║");
-        eprintln!("  ║  Install any model to enable whisper tests:                  ║");
-        eprintln!("  ║                                                              ║");
-        eprintln!("  ║    cargo run -- models install base.en                       ║");
-        eprintln!("  ║                                                              ║");
-        eprintln!("  ╚══════════════════════════════════════════════════════════════╝");
-        eprintln!();
-        None
     }
 }
