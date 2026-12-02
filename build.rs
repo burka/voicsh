@@ -17,8 +17,11 @@ fn main() {
         let hash = String::from_utf8_lossy(&output.stdout).trim().to_string();
         println!("cargo:rustc-env=GIT_HASH={}", hash);
     }
-    println!("cargo:rerun-if-changed=.git/HEAD");
-    println!("cargo:rerun-if-changed=.git/refs/heads/");
+    for git_path in ["HEAD", "refs/heads"] {
+        if let Some(path) = git_path_of(git_path) {
+            println!("cargo:rerun-if-changed={}", path);
+        }
+    }
 
     if cfg!(feature = "cuda") {
         check_cuda();
@@ -32,6 +35,21 @@ fn main() {
     if cfg!(feature = "openblas") {
         check_openblas();
     }
+}
+
+/// Resolve a path inside the git dir via git itself, so it is correct in
+/// normal checkouts and worktrees (where `.git` is a file). `None` when git
+/// is absent or this is not a repository (e.g. a crates.io tarball).
+fn git_path_of(name: &str) -> Option<String> {
+    let output = Command::new("git")
+        .args(["rev-parse", "--git-path", name])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!path.is_empty()).then_some(path)
 }
 
 fn check_cuda() {
