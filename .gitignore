@@ -25,3 +25,6 @@ service-account*.json
 .htpasswd
 *.secret
 
+
+# Benchmark datasets (voicsh benchmark), shared by all worktrees
+/.bench-cache/

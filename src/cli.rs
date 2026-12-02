@@ -4,6 +4,8 @@
 
 use clap::{Parser, Subcommand};
 use clap_complete::Shell;
+#[cfg(feature = "benchmark")]
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 /// Voice typing for Wayland Linux
@@ -158,27 +160,52 @@ pub enum Commands {
         socket: Option<PathBuf>,
     },
 
-    /// Benchmark transcription performance across models
+    /// Compare models: accuracy (WER/CER) on FLEURS, or speed on a WAV file (--audio)
     #[cfg(feature = "benchmark")]
     Benchmark {
         /// Models to benchmark (comma-separated, default: all installed)
         #[arg(conflicts_with = "models")]
         model: Option<String>,
 
-        /// WAV file to benchmark (defaults to test fixture if available)
+        /// Models to benchmark (comma-separated, default: all installed)
+        #[arg(long, value_name = "MODELS")]
+        models: Option<String>,
+
+        /// Language of the FLEURS test split to score on, e.g. de, en, fr
+        #[arg(
+            long,
+            value_name = "LANG",
+            default_value = "de",
+            conflicts_with = "audio"
+        )]
+        lang: String,
+
+        /// Score only N clips, spread evenly over the test split (default: all)
+        #[arg(long, value_name = "N", conflicts_with = "audio")]
+        limit: Option<NonZeroUsize>,
+
+        /// Measure speed on this WAV file instead of accuracy on FLEURS
         #[arg(long, value_name = "FILE")]
         audio: Option<PathBuf>,
 
-        /// Deprecated: use positional argument instead
-        #[arg(long, value_name = "MODELS", hide = true)]
-        models: Option<String>,
-
-        /// Number of iterations to average (default: 1)
-        #[arg(long, short = 'n', value_name = "N", default_value = "1")]
+        /// Number of iterations to average (speed mode only)
+        #[arg(
+            long,
+            short = 'n',
+            value_name = "N",
+            default_value = "1",
+            requires = "audio"
+        )]
         iterations: usize,
 
-        /// Output format: table (default) or json
-        #[arg(long, short = 'o', value_name = "FORMAT", default_value = "table")]
+        /// Output format: table (default) or json (speed mode only)
+        #[arg(
+            long,
+            short = 'o',
+            value_name = "FORMAT",
+            default_value = "table",
+            requires = "audio"
+        )]
         output: String,
 
         /// Number of CPU threads for inference (default: auto)
@@ -672,36 +699,72 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "benchmark")]
+    fn parse_benchmark(args: &[&str]) -> Commands {
+        let cli = Cli::try_parse_from(["voicsh", "benchmark"].iter().chain(args)).unwrap();
+        cli.command.unwrap()
+    }
+
     #[test]
     #[cfg(feature = "benchmark")]
-    fn test_parse_benchmark() {
-        let cli = Cli::try_parse_from(["voicsh", "benchmark"]).unwrap();
-        match cli.command {
-            Some(Commands::Benchmark {
+    fn test_parse_benchmark_defaults_to_german_fleurs_accuracy() {
+        match parse_benchmark(&[]) {
+            Commands::Benchmark {
                 model,
-                audio,
                 models,
+                lang,
+                limit,
+                audio,
                 iterations,
                 output,
                 threads,
-            }) => {
-                assert!(model.is_none());
-                assert!(audio.is_none());
-                assert!(models.is_none());
+            } => {
+                assert_eq!(model, None);
+                assert_eq!(models, None);
+                assert_eq!(lang, "de");
+                assert_eq!(limit, None);
+                assert_eq!(audio, None);
                 assert_eq!(iterations, 1);
                 assert_eq!(output, "table");
-                assert!(threads.is_none());
+                assert_eq!(threads, None);
             }
-            _ => panic!("Expected Benchmark command"),
+            other => panic!("Expected Benchmark command, got {other:?}"),
         }
     }
 
     #[test]
     #[cfg(feature = "benchmark")]
-    fn test_parse_benchmark_with_all_options() {
-        let cli = Cli::try_parse_from([
-            "voicsh",
-            "benchmark",
+    fn test_parse_benchmark_accuracy_options() {
+        match parse_benchmark(&[
+            "--models",
+            "parakeet-ultra-0.6b-int8,large",
+            "--lang",
+            "fr",
+            "--limit",
+            "50",
+            "-t",
+            "8",
+        ]) {
+            Commands::Benchmark {
+                models,
+                lang,
+                limit,
+                threads,
+                ..
+            } => {
+                assert_eq!(models.as_deref(), Some("parakeet-ultra-0.6b-int8,large"));
+                assert_eq!(lang, "fr");
+                assert_eq!(limit, NonZeroUsize::new(50));
+                assert_eq!(threads, Some(8));
+            }
+            other => panic!("Expected Benchmark command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "benchmark")]
+    fn test_parse_benchmark_speed_options() {
+        match parse_benchmark(&[
             "--audio",
             "test.wav",
             "--models",
@@ -712,53 +775,78 @@ mod tests {
             "json",
             "--threads",
             "8",
-        ])
-        .unwrap();
-        match cli.command {
-            Some(Commands::Benchmark {
+        ]) {
+            Commands::Benchmark {
                 model,
                 audio,
                 models,
                 iterations,
                 output,
                 threads,
-            }) => {
-                assert!(model.is_none());
+                ..
+            } => {
+                assert_eq!(model, None);
                 assert_eq!(audio, Some(PathBuf::from("test.wav")));
                 assert_eq!(models.as_deref(), Some("tiny.en,base.en"));
                 assert_eq!(iterations, 3);
                 assert_eq!(output, "json");
                 assert_eq!(threads, Some(8));
             }
-            _ => panic!("Expected Benchmark command"),
+            other => panic!("Expected Benchmark command, got {other:?}"),
         }
     }
 
     #[test]
     #[cfg(feature = "benchmark")]
     fn test_parse_benchmark_positional_model() {
-        let cli = Cli::try_parse_from(["voicsh", "benchmark", "base.en"]).unwrap();
-        match cli.command {
-            Some(Commands::Benchmark { model, models, .. }) => {
+        match parse_benchmark(&["base.en"]) {
+            Commands::Benchmark { model, models, .. } => {
                 assert_eq!(model.as_deref(), Some("base.en"));
-                assert!(models.is_none());
+                assert_eq!(models, None);
             }
-            _ => panic!("Expected Benchmark command"),
+            other => panic!("Expected Benchmark command, got {other:?}"),
         }
     }
 
     #[test]
     #[cfg(feature = "benchmark")]
-    fn test_benchmark_positional_conflicts_with_models_flag() {
-        let result = Cli::try_parse_from([
-            "voicsh",
-            "benchmark",
-            "base.en",
-            "--models",
-            "tiny.en,base.en",
-        ]);
-        let err = result.unwrap_err();
-        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    fn test_parse_benchmark_rejects_mixed_modes() {
+        let cases: [(&str, &[&str], clap::error::ErrorKind); 6] = [
+            (
+                "positional and --models",
+                &["base.en", "--models", "tiny.en"],
+                clap::error::ErrorKind::ArgumentConflict,
+            ),
+            (
+                "--lang with --audio",
+                &["--audio", "a.wav", "--lang", "en"],
+                clap::error::ErrorKind::ArgumentConflict,
+            ),
+            (
+                "--limit with --audio",
+                &["--audio", "a.wav", "--limit", "5"],
+                clap::error::ErrorKind::ArgumentConflict,
+            ),
+            (
+                "--iterations without --audio",
+                &["-n", "3"],
+                clap::error::ErrorKind::MissingRequiredArgument,
+            ),
+            (
+                "--output without --audio",
+                &["-o", "json"],
+                clap::error::ErrorKind::MissingRequiredArgument,
+            ),
+            (
+                "--limit 0",
+                &["--limit", "0"],
+                clap::error::ErrorKind::ValueValidation,
+            ),
+        ];
+        for (name, args, kind) in cases {
+            let err = Cli::try_parse_from(["voicsh", "benchmark"].iter().chain(args)).unwrap_err();
+            assert_eq!(err.kind(), kind, "case: {name}");
+        }
     }
 
     #[test]

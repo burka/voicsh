@@ -130,12 +130,27 @@ All external dependencies are behind traits with test doubles:
 | `CommandExecutor` | `SystemCommandExecutor` | `MockCommandExecutor` / `RecordingExecutor` |
 | `TextSink` | `InjectorSink`, `StdoutSink` | `CollectorSink` |
 | `PortalConnector` | `AshpdConnector` | inline test connector |
+| `ClipLoader` | `FleursSplit` | `MemoryClips` |
 
 ### Conventions
 
 - Unit tests live in `#[cfg(test)] mod tests` inside each file
 - `serde_json` is available as a dependency for JSON test assertions
 - `tempfile` is available for filesystem tests
+
+## Benchmarking models
+
+```bash
+voicsh benchmark                                    # every installed model, German FLEURS test split
+voicsh benchmark --models large,parakeet-ultra-0.6b-int8 --lang de --limit 50
+voicsh benchmark --audio speech.wav                 # speed only, on your own recording
+```
+
+`voicsh benchmark` transcribes the [FLEURS](https://huggingface.co/datasets/google/fleurs) test split of `--lang` (CC-BY-4.0) with each model through the production loader (`open_transcriber`) and prints WER, CER, the real-time factor and the load time. `--limit N` scores N clips spread evenly over the split. Named models that aren't installed are installed first, unless `--no-download` is set. The scorer's text normalizer and its limits are documented in `src/benchmark/score.rs`.
+
+- **Dataset cache:** the split is downloaded on first use, checked against the hub's file sizes and the archive's SHA-256, and converted to 16 kHz PCM16 WAV in `<main checkout>/.bench-cache/fleurs/<config>/`, which every worktree of the clone shares. Outside a source checkout it goes to `~/.cache/voicsh/bench/`. `VOICSH_BENCH_DIR` overrides both. Delete a config's directory to re-download it. Models stay in their usual cache.
+- **Results:** each run writes `~/.local/share/voicsh/benchmarks/<model>.<lang>.json` (`ModelResult` in `src/benchmark/accuracy.rs`), replacing that model's previous result.
+- **Adding a model:** add it to `src/models/catalog.rs`, then run `voicsh benchmark --models <name>,<baseline>`. Compare models only on the same `--lang` and `--limit`.
 
 ## GNOME Extension Development
 

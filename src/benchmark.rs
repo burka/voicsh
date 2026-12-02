@@ -1,6 +1,12 @@
 //! Benchmarking utilities for transcription performance testing.
 //!
 //! Provides system information collection, benchmark execution, and reporting.
+//! Accuracy (WER/CER on FLEURS) lives in [`accuracy`].
+
+pub mod accuracy;
+pub mod fleurs;
+pub mod paths;
+pub mod score;
 
 use serde::{Deserialize, Serialize};
 use std::fs::File;

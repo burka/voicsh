@@ -5,5 +5,3 @@ onnx==1.23.2
 onnxruntime==1.32.0
 onnxscript==0.7.2
 safetensors==0.8.0
-soundfile==0.14.0
-jiwer==4.0.0

@@ -135,29 +135,41 @@ async fn main() -> Result<()> {
         #[cfg(feature = "benchmark")]
         Some(voicsh::cli::Commands::Benchmark {
             model,
-            audio,
             models,
+            lang,
+            limit,
+            audio,
             iterations,
             output,
             threads,
         }) => {
-            if models.is_some() {
-                eprintln!(
-                    "Warning: --models is deprecated and will be removed in a future release."
-                );
-                eprintln!("Use the positional argument instead: voicsh benchmark tiny.en,base.en");
+            let models = model_list(model.or(models));
+            match audio {
+                Some(audio) => {
+                    handle_benchmark_command(
+                        &audio,
+                        models,
+                        iterations,
+                        &output,
+                        cli.no_download,
+                        cli.verbose,
+                        threads,
+                    )
+                    .await?;
+                }
+                None => {
+                    voicsh::benchmark::accuracy::run(
+                        &voicsh::benchmark::accuracy::AccuracyOptions {
+                            models,
+                            language: lang,
+                            limit,
+                            threads,
+                            no_download: cli.no_download,
+                        },
+                    )
+                    .await?;
+                }
             }
-            let models = model.or(models);
-            handle_benchmark_command(
-                audio,
-                models,
-                iterations,
-                &output,
-                cli.no_download,
-                cli.verbose,
-                threads,
-            )
-            .await?;
         }
         #[cfg(feature = "benchmark")]
         Some(voicsh::cli::Commands::AutoTune {
@@ -689,11 +701,23 @@ async fn handle_follow(socket: Option<std::path::PathBuf>) -> Result<()> {
     Ok(())
 }
 
-/// Handle benchmark command.
+/// Models named on the command line (comma-separated); empty = all installed.
+#[cfg(feature = "benchmark")]
+fn model_list(models: Option<String>) -> Vec<String> {
+    models
+        .iter()
+        .flat_map(|list| list.split(','))
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Handle `benchmark --audio`: speed of each model on one WAV file.
 #[cfg(feature = "benchmark")]
 async fn handle_benchmark_command(
-    audio: Option<std::path::PathBuf>,
-    models: Option<String>,
+    audio: &std::path::Path,
+    models: Vec<String>,
     iterations: usize,
     output: &str,
     no_download: bool,
@@ -706,34 +730,13 @@ async fn handle_benchmark_command(
     };
     use voicsh::models::download::list_installed_models;
 
-    // Determine audio file
-    let wav_file = if let Some(path) = audio {
-        path.to_string_lossy().to_string()
-    } else {
-        // Try to use test fixture
-        let fixture_path = "tests/fixtures/quick_brown_fox.wav";
-        if std::path::Path::new(fixture_path).exists() {
-            fixture_path.to_string()
-        } else {
-            eprintln!("Error: No audio file specified and test fixture not found");
-            eprintln!();
-            eprintln!("Usage: voicsh benchmark --audio <file.wav>");
-            eprintln!();
-            eprintln!("Or run from project root to use default test fixture:");
-            eprintln!("  tests/fixtures/quick_brown_fox.wav");
-            std::process::exit(1);
-        }
-    };
+    let wav_file = audio.to_string_lossy().to_string();
 
-    // Determine models to test
-    let model_list: Vec<String> = if let Some(models_str) = models {
-        models_str
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .collect()
-    } else {
-        // Use all installed models (catalog + any extras like quantized variants)
+    // Use all installed models (catalog + any extras like quantized variants)
+    let model_list = if models.is_empty() {
         list_installed_models()
+    } else {
+        models
     };
 
     if model_list.is_empty() {
