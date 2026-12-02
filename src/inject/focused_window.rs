@@ -13,35 +13,62 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
 
-static SWAYMSG_BROKEN: AtomicBool = AtomicBool::new(false);
-static HYPRCTL_BROKEN: AtomicBool = AtomicBool::new(false);
-static GNOME_DBUS_BROKEN: AtomicBool = AtomicBool::new(false);
-static GNOME_INTROSPECT_BROKEN: AtomicBool = AtomicBool::new(false);
-static VOICSH_EXTENSION_BROKEN: AtomicBool = AtomicBool::new(false);
-static PASTE_LOGGED: AtomicBool = AtomicBool::new(false);
-static FALLBACK_LOGGED: AtomicBool = AtomicBool::new(false);
+/// Mutable detection state: circuit-breaker flags, log-once flags, toolkit cache.
+///
+/// Production uses the single [`STATE`] instance; tests construct their own so
+/// they never share mutable state.
+#[derive(Default)]
+struct DetectionState {
+    swaymsg_broken: AtomicBool,
+    hyprctl_broken: AtomicBool,
+    gnome_dbus_broken: AtomicBool,
+    gnome_introspect_broken: AtomicBool,
+    voicsh_extension_broken: AtomicBool,
+    paste_logged: AtomicBool,
+    fallback_logged: AtomicBool,
+    /// PID → Toolkit: a process's toolkit never changes during its lifetime.
+    toolkit_cache: Mutex<HashMap<u32, Toolkit>>,
+}
+
+impl DetectionState {
+    /// Clear broken and log-once flags; the toolkit cache is kept.
+    fn reset_flags(&self) {
+        for flag in [
+            &self.swaymsg_broken,
+            &self.hyprctl_broken,
+            &self.gnome_dbus_broken,
+            &self.gnome_introspect_broken,
+            &self.voicsh_extension_broken,
+            &self.paste_logged,
+            &self.fallback_logged,
+        ] {
+            flag.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// Clear flags and the toolkit cache.
+    fn reset_all(&self) {
+        self.reset_flags();
+        if let Ok(mut cache) = self.toolkit_cache.lock() {
+            cache.clear();
+        }
+    }
+}
+
+static STATE: LazyLock<DetectionState> = LazyLock::new(DetectionState::default);
 
 /// Reset broken-backend flags so all backends are retried on the next detection.
 ///
 /// Does not clear the toolkit cache — call this when you want backends retried
 /// but still want previously detected toolkits to remain cached.
 pub fn reset_broken_flags() {
-    SWAYMSG_BROKEN.store(false, Ordering::Relaxed);
-    HYPRCTL_BROKEN.store(false, Ordering::Relaxed);
-    GNOME_DBUS_BROKEN.store(false, Ordering::Relaxed);
-    GNOME_INTROSPECT_BROKEN.store(false, Ordering::Relaxed);
-    VOICSH_EXTENSION_BROKEN.store(false, Ordering::Relaxed);
-    PASTE_LOGGED.store(false, Ordering::Relaxed);
-    FALLBACK_LOGGED.store(false, Ordering::Relaxed);
+    STATE.reset_flags();
 }
 
 /// Reset detection cache. Call when session environment may have changed
 /// (e.g. compositor restart in daemon mode).
 pub fn reset_detection_cache() {
-    reset_broken_flags();
-    if let Ok(mut cache) = TOOLKIT_CACHE.lock() {
-        cache.clear();
-    }
+    STATE.reset_all();
 }
 
 /// Toolkit used by the focused application.
@@ -78,10 +105,6 @@ pub struct FocusedWindowInfo {
     pub detection_method: &'static str,
 }
 
-/// Cache PID → Toolkit: a process's toolkit never changes during its lifetime.
-static TOOLKIT_CACHE: LazyLock<Mutex<HashMap<u32, Toolkit>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
 /// Detect full information about the currently focused window.
 ///
 /// Tries each compositor backend in order:
@@ -89,28 +112,28 @@ static TOOLKIT_CACHE: LazyLock<Mutex<HashMap<u32, Toolkit>>> =
 /// Extracts app_id, PID, and toolkit.
 pub fn detect_focused_window_info() -> FocusedWindowInfo {
     // Try swaymsg (Sway / i3-compatible)
-    if !SWAYMSG_BROKEN.load(Ordering::Relaxed)
+    if !STATE.swaymsg_broken.load(Ordering::Relaxed)
         && let Some(info) = detect_info_via_swaymsg()
     {
         return info;
     }
 
     // Try hyprctl (Hyprland)
-    if !HYPRCTL_BROKEN.load(Ordering::Relaxed)
+    if !STATE.hyprctl_broken.load(Ordering::Relaxed)
         && let Some(info) = detect_info_via_hyprctl()
     {
         return info;
     }
 
     // Try voicsh GNOME extension D-Bus (works on GNOME 45+ where Introspect is restricted)
-    if !VOICSH_EXTENSION_BROKEN.load(Ordering::Relaxed)
+    if !STATE.voicsh_extension_broken.load(Ordering::Relaxed)
         && let Some(info) = detect_info_via_voicsh_extension()
     {
         return info;
     }
 
     // Try GNOME Shell Introspect (GNOME 41+)
-    if !GNOME_INTROSPECT_BROKEN.load(Ordering::Relaxed)
+    if !STATE.gnome_introspect_broken.load(Ordering::Relaxed)
         && let Some(info) = detect_info_via_gnome_introspect_full()
     {
         return info;
@@ -118,7 +141,7 @@ pub fn detect_focused_window_info() -> FocusedWindowInfo {
 
     // Try GNOME Shell D-Bus via Shell.Eval (disabled on GNOME 45+).
     // Tried last among GNOME backends: gnome-introspect provides PID, this does not.
-    if !GNOME_DBUS_BROKEN.load(Ordering::Relaxed)
+    if !STATE.gnome_dbus_broken.load(Ordering::Relaxed)
         && let Some(app_id) = detect_via_gnome_dbus()
     {
         return build_window_info(app_id, None, "gnome-dbus");
@@ -146,7 +169,7 @@ pub fn detect_focused_window_info() -> FocusedWindowInfo {
 
 /// Detect toolkit from `/proc/<pid>/maps` by matching loaded shared library names.
 pub fn detect_toolkit(pid: u32) -> Toolkit {
-    if let Ok(cache) = TOOLKIT_CACHE.lock()
+    if let Ok(cache) = STATE.toolkit_cache.lock()
         && let Some(&cached) = cache.get(&pid)
     {
         return cached;
@@ -154,7 +177,7 @@ pub fn detect_toolkit(pid: u32) -> Toolkit {
 
     let toolkit = detect_toolkit_from_proc(pid);
 
-    if let Ok(mut cache) = TOOLKIT_CACHE.lock() {
+    if let Ok(mut cache) = STATE.toolkit_cache.lock() {
         cache.insert(pid, toolkit);
     }
 
@@ -249,7 +272,7 @@ fn build_window_info(
 fn detect_info_via_swaymsg() -> Option<FocusedWindowInfo> {
     let mut cmd = Command::new("swaymsg");
     cmd.args(["-t", "get_tree", "-r"]);
-    let output = run_and_mark_broken(&mut cmd, &SWAYMSG_BROKEN)?;
+    let output = run_and_mark_broken(&mut cmd, &STATE.swaymsg_broken)?;
 
     let json_str = String::from_utf8_lossy(&output.stdout);
     let tree: serde_json::Value = serde_json::from_str(&json_str).ok()?;
@@ -291,7 +314,7 @@ fn find_focused_node_with_pid(node: &serde_json::Value) -> Option<(String, Optio
 fn detect_info_via_hyprctl() -> Option<FocusedWindowInfo> {
     let mut cmd = Command::new("hyprctl");
     cmd.args(["activewindow", "-j"]);
-    let output = run_and_mark_broken(&mut cmd, &HYPRCTL_BROKEN)?;
+    let output = run_and_mark_broken(&mut cmd, &STATE.hyprctl_broken)?;
 
     let json_str = String::from_utf8_lossy(&output.stdout);
     let (app_id, pid) = extract_class_and_pid_hyprctl(&json_str)?;
@@ -331,7 +354,7 @@ fn detect_info_via_voicsh_extension() -> Option<FocusedWindowInfo> {
         cmd.env("DBUS_SESSION_BUS_ADDRESS", &fresh_addr);
     }
 
-    let output = run_and_mark_broken(&mut cmd, &VOICSH_EXTENSION_BROKEN)?;
+    let output = run_and_mark_broken(&mut cmd, &STATE.voicsh_extension_broken)?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     parse_voicsh_extension_response(&stdout)
 }
@@ -408,7 +431,7 @@ fn detect_info_via_gnome_introspect_full() -> Option<FocusedWindowInfo> {
         cmd.env("DBUS_SESSION_BUS_ADDRESS", &fresh_addr);
     }
 
-    let output = run_and_mark_broken(&mut cmd, &GNOME_INTROSPECT_BROKEN)?;
+    let output = run_and_mark_broken(&mut cmd, &STATE.gnome_introspect_broken)?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let (app_id, pid) = extract_focused_app_and_pid_from_introspect(&stdout)?;
     Some(build_window_info(app_id, pid, "gnome-introspect"))
@@ -564,14 +587,14 @@ pub fn resolve_paste_key(configured: &str, verbosity: u8) -> &str {
                 "  [paste] {} app_id=\"{}\" → {:?} → {}",
                 method, id, kind, key
             ),
-            None if !PASTE_LOGGED.swap(true, Ordering::Relaxed) => eprintln!(
+            None if !STATE.paste_logged.swap(true, Ordering::Relaxed) => eprintln!(
                 "  [paste] {} → {:?} → {}\n  \
                  Hint: Set paste_key in config if wrong: paste_key = \"ctrl+shift+v\"",
                 method, kind, key
             ),
             None => {}
         }
-    } else if verbosity >= 1 && !PASTE_LOGGED.swap(true, Ordering::Relaxed) {
+    } else if verbosity >= 1 && !STATE.paste_logged.swap(true, Ordering::Relaxed) {
         match &app_id {
             Some(id) => eprintln!("  [paste] {} → {}", id, key),
             None => eprintln!("  [paste] {} → {}", method, key),
@@ -595,7 +618,7 @@ fn detect_window_kind_verbose(verbose: bool) -> (WindowKind, Option<String>, &'s
 
     if verbose
         && info.detection_method.starts_with("gnome-fallback")
-        && !FALLBACK_LOGGED.swap(true, Ordering::Relaxed)
+        && !STATE.fallback_logged.swap(true, Ordering::Relaxed)
     {
         eprintln!("  [paste] GNOME detected, defaulting to ctrl+shift+v");
     }
@@ -658,7 +681,7 @@ fn detect_via_gnome_dbus() -> Option<String> {
         Ok(output) => output,
         Err(e) => {
             if is_permanent_error(&e) {
-                GNOME_DBUS_BROKEN.store(true, Ordering::Relaxed);
+                STATE.gnome_dbus_broken.store(true, Ordering::Relaxed);
             }
             return None;
         }
@@ -666,7 +689,7 @@ fn detect_via_gnome_dbus() -> Option<String> {
 
     if !output.status.success() {
         // D-Bus method not available — permanent on this compositor version
-        GNOME_DBUS_BROKEN.store(true, Ordering::Relaxed);
+        STATE.gnome_dbus_broken.store(true, Ordering::Relaxed);
         return None;
     }
 
@@ -676,7 +699,7 @@ fn detect_via_gnome_dbus() -> Option<String> {
 
     if parsed.is_none() {
         // Shell.Eval is disabled (GNOME 45+) — permanent
-        GNOME_DBUS_BROKEN.store(true, Ordering::Relaxed);
+        STATE.gnome_dbus_broken.store(true, Ordering::Relaxed);
     }
 
     parsed
@@ -1333,35 +1356,63 @@ mod tests {
         let _ = is_gnome_desktop();
     }
 
-    // --- Circuit breaker ---
+    // --- Detection state (each test owns its instance) ---
 
-    #[test]
-    fn test_circuit_breaker_flags_are_false_by_default() {
-        // Reset first to avoid cross-test interference from parallel runs
-        reset_detection_cache();
-        assert!(!SWAYMSG_BROKEN.load(Ordering::Relaxed));
-        assert!(!HYPRCTL_BROKEN.load(Ordering::Relaxed));
-        assert!(!GNOME_DBUS_BROKEN.load(Ordering::Relaxed));
-        assert!(!GNOME_INTROSPECT_BROKEN.load(Ordering::Relaxed));
-        assert!(!VOICSH_EXTENSION_BROKEN.load(Ordering::Relaxed));
+    fn flags(state: &DetectionState) -> [&AtomicBool; 7] {
+        [
+            &state.swaymsg_broken,
+            &state.hyprctl_broken,
+            &state.gnome_dbus_broken,
+            &state.gnome_introspect_broken,
+            &state.voicsh_extension_broken,
+            &state.paste_logged,
+            &state.fallback_logged,
+        ]
+    }
+
+    fn flag_values(state: &DetectionState) -> Vec<bool> {
+        flags(state)
+            .iter()
+            .map(|flag| flag.load(Ordering::Relaxed))
+            .collect()
+    }
+
+    fn set_all_flags(state: &DetectionState) {
+        for flag in flags(state) {
+            flag.store(true, Ordering::Relaxed);
+        }
     }
 
     #[test]
-    fn test_reset_detection_cache() {
-        // Set all flags to true
-        SWAYMSG_BROKEN.store(true, Ordering::Relaxed);
-        HYPRCTL_BROKEN.store(true, Ordering::Relaxed);
-        GNOME_DBUS_BROKEN.store(true, Ordering::Relaxed);
-        GNOME_INTROSPECT_BROKEN.store(true, Ordering::Relaxed);
-        VOICSH_EXTENSION_BROKEN.store(true, Ordering::Relaxed);
+    fn test_detection_state_flags_are_false_by_default() {
+        assert_eq!(flag_values(&DetectionState::default()), vec![false; 7]);
+    }
 
-        reset_detection_cache();
+    #[test]
+    fn test_reset_flags_clears_flags_but_keeps_toolkit_cache() {
+        let state = DetectionState::default();
+        set_all_flags(&state);
+        state.toolkit_cache.lock().unwrap().insert(1, Toolkit::Gtk4);
 
-        assert!(!SWAYMSG_BROKEN.load(Ordering::Relaxed));
-        assert!(!HYPRCTL_BROKEN.load(Ordering::Relaxed));
-        assert!(!GNOME_DBUS_BROKEN.load(Ordering::Relaxed));
-        assert!(!GNOME_INTROSPECT_BROKEN.load(Ordering::Relaxed));
-        assert!(!VOICSH_EXTENSION_BROKEN.load(Ordering::Relaxed));
+        state.reset_flags();
+
+        assert_eq!(flag_values(&state), vec![false; 7]);
+        assert_eq!(
+            state.toolkit_cache.lock().unwrap().get(&1),
+            Some(&Toolkit::Gtk4)
+        );
+    }
+
+    #[test]
+    fn test_reset_all_clears_flags_and_toolkit_cache() {
+        let state = DetectionState::default();
+        set_all_flags(&state);
+        state.toolkit_cache.lock().unwrap().insert(1, Toolkit::Gtk4);
+
+        state.reset_all();
+
+        assert_eq!(flag_values(&state), vec![false; 7]);
+        assert!(state.toolkit_cache.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -1555,23 +1606,6 @@ mod tests {
     fn test_extract_gvariant_uint32_no_match() {
         let text = "'app-id': <'foo'>";
         assert_eq!(extract_gvariant_uint32(text, "'pid': <uint32 "), None);
-    }
-
-    // --- Toolkit cache ---
-
-    #[test]
-    fn test_reset_detection_cache_clears_toolkit_cache() {
-        // Insert a value into the toolkit cache
-        if let Ok(mut cache) = TOOLKIT_CACHE.lock() {
-            cache.insert(99999, Toolkit::Gtk4);
-        }
-        reset_detection_cache();
-        if let Ok(cache) = TOOLKIT_CACHE.lock() {
-            assert!(
-                cache.is_empty(),
-                "Toolkit cache should be empty after reset"
-            );
-        }
     }
 
     // --- voicsh extension D-Bus response parsing ---
