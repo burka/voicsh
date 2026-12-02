@@ -8,9 +8,6 @@
 
 use anyhow::{Context, bail};
 use flate2::read::GzDecoder;
-use hf_hub::progress::{DownloadEvent, ProgressEvent, ProgressHandler};
-use indicatif::{ProgressBar, ProgressStyle};
-use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{BufReader, Read};
@@ -19,6 +16,8 @@ use std::path::{Path, PathBuf};
 
 use crate::audio::wav::WavAudioSource;
 use crate::defaults::SAMPLE_RATE;
+use crate::models::checksum::verify_file_sha256;
+use crate::models::download::{DownloadReporter, download_bar};
 
 /// Dataset repository on the Hugging Face hub.
 pub const DATASET: &str = "google/fleurs";
@@ -334,13 +333,13 @@ async fn download(staging: &Path, config: &str, dir: &Path) -> anyhow::Result<(P
     let repo = client.dataset(owner, name);
     let mut paths = Vec::new();
     for file in &remote {
-        let bar = byte_bar(&file.path, file.size);
+        let bar = download_bar(&file.path, file.size);
         let path = repo
             .download_file()
             .filename(&file.path)
             .revision(REVISION)
             .local_dir(staging.to_path_buf())
-            .progress(DownloadBar(bar.clone()))
+            .progress(DownloadReporter::for_bar(bar.clone()))
             .send()
             .await
             .with_context(|| {
@@ -430,7 +429,8 @@ fn order_like(remote: &mut Vec<RemoteFile>, files: &[String]) -> anyhow::Result<
     Ok(())
 }
 
-/// Check the downloaded file's size, and its SHA-256 when the hub knows it.
+/// Check the downloaded file's size, and its SHA-256 when the hub knows it
+/// (a file with the wrong digest is removed).
 fn verify(path: &Path, expected: &RemoteFile) -> anyhow::Result<()> {
     let size = fs::metadata(path)?.len();
     if size != expected.size {
@@ -441,33 +441,9 @@ fn verify(path: &Path, expected: &RemoteFile) -> anyhow::Result<()> {
         );
     }
     if let Some(sha256) = &expected.sha256 {
-        let actual = file_sha256(path)?;
-        if !actual.eq_ignore_ascii_case(sha256) {
-            bail!(
-                "{} has SHA-256 {actual}, expected {sha256}. Run the command again to re-download.",
-                path.display()
-            );
-        }
+        verify_file_sha256(path, sha256)?;
     }
     Ok(())
-}
-
-fn file_sha256(path: &Path) -> anyhow::Result<String> {
-    let mut file = File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0; 1 << 20];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
 }
 
 fn extract_with_progress(
@@ -477,7 +453,7 @@ fn extract_with_progress(
 ) -> anyhow::Result<usize> {
     let file = File::open(archive)?;
     eprintln!("Converting {} clips to 16-bit PCM...", clips.len());
-    let bar = byte_bar("test.tar.gz", file.metadata()?.len());
+    let bar = download_bar("test.tar.gz", file.metadata()?.len());
     let extracted = extract_clips(bar.wrap_read(BufReader::new(file)), clips, audio_dir)?;
     bar.finish_and_clear();
     Ok(extracted)
@@ -564,39 +540,6 @@ fn write_pcm16(path: &Path, samples: &[i16]) -> anyhow::Result<()> {
     }
     writer.finalize()?;
     Ok(())
-}
-
-fn byte_bar(label: &str, total_bytes: u64) -> ProgressBar {
-    let bar = ProgressBar::new(total_bytes);
-    if let Ok(style) = ProgressStyle::default_bar()
-        .template("{msg} [{bar:40.cyan/blue}] {bytes}/{total_bytes} ({eta})")
-    {
-        bar.set_style(style.progress_chars("=> "));
-    }
-    bar.set_message(label.to_string());
-    bar
-}
-
-/// Drives an indicatif bar from hf-hub download events.
-struct DownloadBar(ProgressBar);
-
-impl ProgressHandler for DownloadBar {
-    fn on_progress(&self, event: &ProgressEvent) {
-        let ProgressEvent::Download(event) = event else {
-            return;
-        };
-        match event {
-            DownloadEvent::Progress { files } => {
-                for file in files {
-                    self.0.set_position(file.bytes_completed);
-                }
-            }
-            DownloadEvent::AggregateProgress {
-                bytes_completed, ..
-            } => self.0.set_position(*bytes_completed),
-            _ => {}
-        }
-    }
 }
 
 #[cfg(test)]
@@ -860,13 +803,21 @@ mod tests {
             size_error.contains("is 3 bytes, expected 4"),
             "{size_error}"
         );
-        let digest_error = verify(&path, &remote(3, Some(&"0".repeat(64))))
-            .unwrap_err()
-            .to_string();
-        assert!(
-            digest_error.contains(&format!("has SHA-256 {sha256_abc}")),
-            "{digest_error}"
-        );
+        let zeros = "0".repeat(64);
+        let digest_error = verify(&path, &remote(3, Some(&zeros))).unwrap_err();
+        match digest_error.downcast_ref::<crate::error::VoicshError>() {
+            Some(crate::error::VoicshError::ChecksumMismatch {
+                file,
+                expected,
+                actual,
+            }) => {
+                assert_eq!(file, &path.display().to_string());
+                assert_eq!(expected, &zeros);
+                assert_eq!(actual, sha256_abc);
+            }
+            other => panic!("expected ChecksumMismatch, got {other:?}"),
+        }
+        assert_eq!(path.exists(), false, "corrupt download is removed");
     }
 
     /// The hub's answer for de_de at [`REVISION`], verbatim.
