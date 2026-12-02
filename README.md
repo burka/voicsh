@@ -30,6 +30,7 @@ voicsh --once                   # single utterance → exit
 
 # Pipe mode (no mic/runtime deps needed):
 cat file.wav | voicsh
+voicsh transcribe-file file.wav # same, via the running daemon's loaded model
 
 voicsh --help                   # all commands and options
 ```
@@ -48,6 +49,8 @@ Mic/WAV → VAD → Chunker → Whisper → Post-processor → Text injection
 4. Text injected via xdg-desktop-portal (GNOME/KDE), wtype, or ydotool
 
 Pipe mode (`cat file.wav | voicsh`) skips injection and writes to stdout.
+Pipe mode and `transcribe-file` read WAV only; `voicsh transcribe-file --help`
+lists the supported encodings and the ffmpeg command that converts anything else.
 
 For integrations that keep the model warm, run `voicsh daemon` and send
 newline-delimited JSON over its Unix socket. The daemon accepts WAV file jobs

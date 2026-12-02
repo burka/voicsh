@@ -145,6 +145,8 @@ optional = true
 tempfile = "3"
 sysinfo = "0.40"
 criterion = "0.8"
+# Paused virtual time (`#[tokio::test(start_paused = true)]`) for timeout tests.
+tokio = { version = "1", features = ["test-util"] }
 
 [[bench]]
 name = "wav_transcription"
