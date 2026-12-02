@@ -219,7 +219,7 @@ fn parse_row(line: &str) -> anyhow::Result<Clip> {
 pub fn select_evenly(clips: &[Clip], limit: Option<NonZeroUsize>) -> Vec<Clip> {
     match limit {
         Some(limit) if limit.get() < clips.len() => (0..limit.get())
-            .map(|index| clips[index * clips.len() / limit.get()].clone())
+            .map(|index| clips[index * clips.len() / limit].clone())
             .collect(),
         _ => clips.to_vec(),
     }
