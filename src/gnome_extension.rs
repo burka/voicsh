@@ -1,9 +1,17 @@
 //! GNOME Shell extension install and uninstall logic.
+//!
+//! GNOME Shell scans the extension directories once, at startup
+//! (`ExtensionManager._loadExtensions` in gnome-shell's `js/ui/extensionSystem.js`).
+//! An extension the running shell has already discovered is activated live by
+//! adding it to `enabled-extensions`; a newly created extension directory stays
+//! invisible to the running shell until it starts again (on Wayland: the next
+//! login). [`activate`] decides which case applies and verifies the result.
 
 use anyhow::{Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 const EXTENSION_JS: &str = include_str!("../gnome/voicsh@voic.sh/extension.js");
 const METADATA_JSON: &str = include_str!("../gnome/voicsh@voic.sh/metadata.json");
@@ -12,6 +20,20 @@ const GSCHEMA_XML: &str =
     include_str!("../gnome/voicsh@voic.sh/schemas/org.gnome.shell.extensions.voicsh.gschema.xml");
 
 const EXTENSION_UUID: &str = "voicsh@voic.sh";
+
+const SHELL_SCHEMA: &str = "org.gnome.shell";
+const ENABLED_EXTENSIONS_KEY: &str = "enabled-extensions";
+const DISABLED_EXTENSIONS_KEY: &str = "disabled-extensions";
+const DISABLE_USER_EXTENSIONS_KEY: &str = "disable-user-extensions";
+
+/// How often GNOME Shell is asked whether it has activated the extension, and
+/// how long to wait between asks. Activation takes milliseconds; the budget
+/// only absorbs a busy shell.
+const ACTIVATION_POLLS: usize = 20;
+const ACTIVATION_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Next step for when GNOME settings cannot be written from this process.
+const MANUAL_ENABLE_HINT: &str = "Is GNOME Shell installed? From inside your GNOME session, run: gnome-extensions enable voicsh@voic.sh";
 
 /// Install the GNOME Shell extension and systemd user service.
 pub fn install_gnome_extension() -> Result<()> {
@@ -24,9 +46,20 @@ pub fn install_gnome_extension() -> Result<()> {
 
     // Step 2: Install GNOME extension
     eprintln!("Installing GNOME extension...");
-    install_extension_files()?;
+    let runner = SystemRunner;
+    let before = query_extension(&runner);
+    let code_changed = install_extension_files(&runner)?;
 
-    println!("Service installed and started. Log out and back in to activate the panel indicator.");
+    // Step 3: Enable it and report whether the running shell activated it
+    let activation = activate(&runner, &before, code_changed, &|| {
+        std::thread::sleep(ACTIVATION_POLL_INTERVAL)
+    })?;
+    let session_is_x11 = std::env::var("XDG_SESSION_TYPE").is_ok_and(|kind| kind == "x11");
+    let message = activation.message(session_is_x11);
+    if let Activation::Failed(_) = activation {
+        anyhow::bail!(message);
+    }
+    println!("{message}");
 
     Ok(())
 }
@@ -57,102 +90,374 @@ pub fn uninstall_gnome_extension() -> Result<()> {
     Ok(())
 }
 
-fn install_extension_files() -> Result<()> {
-    let extension_dir = get_extension_dir()?;
-    let schemas_dir = extension_dir.join("schemas");
-    write_extension_files(&extension_dir)?;
+/// Captured result of an external command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CommandOutput {
+    success: bool,
+    stdout: String,
+    stderr: String,
+}
 
-    // Compile schemas
-    let compile_status = Command::new("glib-compile-schemas")
-        .arg(&schemas_dir)
-        .status();
+/// Runs external programs. Injected so the install logic is testable without
+/// a GNOME session.
+trait CommandRunner {
+    fn run(&self, program: &str, args: &[&str]) -> std::io::Result<CommandOutput>;
+}
 
-    match compile_status {
-        Ok(status) if status.success() => {}
-        Ok(_) => {
-            anyhow::bail!("glib-compile-schemas failed. Is glib-2.0 installed?");
-        }
-        Err(_) => {
-            anyhow::bail!(
-                "glib-compile-schemas not found. Install glib-2.0 development tools (e.g., libglib2.0-dev on Debian/Ubuntu)"
-            );
+/// Runs real processes under the C locale, so the output parsed here
+/// (`gnome-extensions info` labels are translated) is stable.
+struct SystemRunner;
+
+impl CommandRunner for SystemRunner {
+    fn run(&self, program: &str, args: &[&str]) -> std::io::Result<CommandOutput> {
+        let output = Command::new(program)
+            .args(args)
+            .env("LC_ALL", "C")
+            .output()?;
+        Ok(CommandOutput {
+            success: output.status.success(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
+}
+
+/// An extension's state as GNOME Shell reports it (`gnome-extensions info`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExtensionState {
+    Active,
+    /// Discovered but its code was never loaded (it was not enabled at startup).
+    Initialized,
+    /// `ERROR` or `OUT OF DATE`: the shell will not activate it this session.
+    Failed(String),
+    /// Transitional or other states (`INACTIVE`, `ACTIVATING`, ...).
+    Other(String),
+}
+
+impl ExtensionState {
+    fn parse(label: &str) -> Self {
+        match label {
+            "ACTIVE" => Self::Active,
+            "INITIALIZED" => Self::Initialized,
+            "ERROR" | "OUT OF DATE" => Self::Failed(label.to_string()),
+            other => Self::Other(other.to_string()),
         }
     }
+}
 
-    // Enable extension (user might not be in a GNOME session, so log errors but don't fail)
-    if let Err(e) = Command::new("gnome-extensions")
-        .args(["enable", EXTENSION_UUID])
-        .status()
-    {
-        eprintln!(
-            "Warning: Failed to enable extension (not in GNOME session?): {}",
-            e
-        );
+/// What the running GNOME Shell knows about the extension.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ShellView {
+    /// No GNOME Shell answered (not inside a GNOME session, or not installed).
+    Unreachable,
+    /// The shell runs but has not discovered the extension directory.
+    Undiscovered,
+    Discovered(ExtensionState),
+}
+
+/// Ask the running GNOME Shell about the extension via `gnome-extensions info`.
+fn query_extension(runner: &dyn CommandRunner) -> ShellView {
+    match runner.run("gnome-extensions", &["info", EXTENSION_UUID]) {
+        Ok(output) if output.success => ShellView::Discovered(parse_info_state(&output.stdout)),
+        // gnome-extensions prints `Extension “<uuid>” doesn't exist` when the shell
+        // answered but does not know the UUID; it prints nothing or a connection
+        // error when no shell answered.
+        Ok(output) if output.stderr.contains("exist") => ShellView::Undiscovered,
+        Ok(_) | Err(_) => ShellView::Unreachable,
     }
+}
 
-    // The enable above can succeed silently while the indicator never loads,
-    // so check GNOME's global kill-switch and tell the user how to clear it.
-    warn_if_user_extensions_disabled();
+/// Extract the `State:` line from `gnome-extensions info` output.
+fn parse_info_state(info: &str) -> ExtensionState {
+    info.lines()
+        .find_map(|line| line.trim().strip_prefix("State:"))
+        .map_or(ExtensionState::Other("UNKNOWN".to_string()), |label| {
+            ExtensionState::parse(label.trim())
+        })
+}
 
-    Ok(())
+/// Why the panel indicator appears only after GNOME Shell restarts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RestartReason {
+    /// The shell started before the extension directory existed.
+    NewInstall,
+    /// The shell keeps the previously loaded extension code until it exits.
+    CodeUpdated,
+    /// No running shell could be asked.
+    ShellUnreachable,
+}
+
+/// Outcome of enabling the installed extension.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Activation {
+    Active,
+    AfterShellRestart(RestartReason),
+    BlockedByKillSwitch,
+    /// The shell reported a state it will not leave this session.
+    Failed(String),
+    /// Still not active after the polling budget; holds the last state seen.
+    Pending(String),
+}
+
+impl Activation {
+    /// The line telling the user what happened and, if needed, what to do next.
+    fn message(&self, session_is_x11: bool) -> String {
+        // X11 sessions (GNOME 49 and older) can restart the shell in place;
+        // Wayland sessions restart it only by logging in again.
+        let restart = if session_is_x11 {
+            "Restart GNOME Shell (Alt+F2, type r, Enter) or log out and back in"
+        } else {
+            "Log out and back in"
+        };
+        match self {
+            Self::Active => "Panel indicator active.".to_string(),
+            Self::AfterShellRestart(RestartReason::NewInstall) => format!(
+                "{restart} to show the panel indicator: GNOME Shell discovers newly installed extensions only when it starts."
+            ),
+            Self::AfterShellRestart(RestartReason::CodeUpdated) => format!(
+                "{restart} to load the updated panel indicator: GNOME Shell keeps the previous extension code until it restarts."
+            ),
+            Self::AfterShellRestart(RestartReason::ShellUnreachable) => {
+                "Extension enabled; the panel indicator appears at your next GNOME login \
+                 (no running GNOME Shell answered from this session)."
+                    .to_string()
+            }
+            Self::BlockedByKillSwitch => format!(
+                "Extension enabled, but GNOME keeps all user extensions off \
+                 ({DISABLE_USER_EXTENSIONS_KEY}=true), so the panel indicator stays hidden.\n\
+                 Turn user extensions on (this re-activates your other user extensions too), then rerun the install:\n\
+                 \x20\x20gsettings set {SHELL_SCHEMA} {DISABLE_USER_EXTENSIONS_KEY} false\n\
+                 \x20\x20voicsh install-gnome-extension"
+            ),
+            Self::Failed(state) => format!(
+                "GNOME Shell could not activate the extension (state: {state}). \
+                 See why with: journalctl --user -b -g {EXTENSION_UUID} — then log out and back in."
+            ),
+            Self::Pending(state) => format!(
+                "Extension enabled, but GNOME Shell has not activated it yet (state: {state}). \
+                 Check with: gnome-extensions info {EXTENSION_UUID} — log out and back in if it stays inactive."
+            ),
+        }
+    }
+}
+
+/// Enable the extension and determine whether the running shell activated it.
+///
+/// `before` is the shell's view of the extension before the files were
+/// written; `code_changed` tells whether the install changed them. `pause`
+/// waits between activation polls.
+fn activate(
+    runner: &dyn CommandRunner,
+    before: &ShellView,
+    code_changed: bool,
+    pause: &dyn Fn(),
+) -> Result<Activation> {
+    let kill_switch_on = user_extensions_globally_disabled(runner)?;
+    // The settings are the shell's source of truth: a discovered extension is
+    // activated live on change, an undiscovered one at the next shell start.
+    enable_in_settings(runner)?;
+
+    if kill_switch_on {
+        return Ok(Activation::BlockedByKillSwitch);
+    }
+    Ok(match before {
+        ShellView::Unreachable => Activation::AfterShellRestart(RestartReason::ShellUnreachable),
+        ShellView::Undiscovered => Activation::AfterShellRestart(RestartReason::NewInstall),
+        ShellView::Discovered(state) if code_changed && *state != ExtensionState::Initialized => {
+            Activation::AfterShellRestart(RestartReason::CodeUpdated)
+        }
+        ShellView::Discovered(_) => wait_for_activation(runner, pause),
+    })
+}
+
+/// Poll the shell until it reports the extension active or failed.
+fn wait_for_activation(runner: &dyn CommandRunner, pause: &dyn Fn()) -> Activation {
+    let mut last_state = String::from("UNKNOWN");
+    for poll in 0..ACTIVATION_POLLS {
+        if poll > 0 {
+            pause();
+        }
+        match query_extension(runner) {
+            ShellView::Discovered(ExtensionState::Active) => return Activation::Active,
+            ShellView::Discovered(ExtensionState::Failed(state)) => {
+                return Activation::Failed(state);
+            }
+            ShellView::Discovered(ExtensionState::Initialized) => {
+                last_state = "INITIALIZED".to_string();
+            }
+            ShellView::Discovered(ExtensionState::Other(state)) => last_state = state,
+            ShellView::Undiscovered | ShellView::Unreachable => {
+                last_state = "not reported by GNOME Shell".to_string();
+            }
+        }
+    }
+    Activation::Pending(last_state)
 }
 
 /// GNOME's `org.gnome.shell disable-user-extensions` is a global kill-switch:
-/// while it is `true`, every user-installed extension stays inactive even after
-/// `gnome-extensions enable` reports success. We don't flip it automatically —
-/// it affects all of the user's extensions — but we surface the exact fix so a
-/// silently-missing indicator isn't a mystery.
-fn warn_if_user_extensions_disabled() {
-    let output = Command::new("gsettings")
-        .args(["get", "org.gnome.shell", "disable-user-extensions"])
-        .output();
-
-    match output {
-        Ok(out) if out.status.success() => {
-            if !user_extensions_globally_disabled(&String::from_utf8_lossy(&out.stdout)) {
-                return;
-            }
-            eprintln!(
-                "Note: GNOME has all user extensions globally disabled \
-                 (disable-user-extensions=true), so the voicsh indicator will not appear.\n\
-                 To enable it, run:\n\
-                 \x20\x20gsettings set org.gnome.shell disable-user-extensions false\n\
-                 This re-activates your other user extensions too. Then log out and back in."
-            );
-        }
-        // gsettings missing or schema unavailable (not a GNOME session) — nothing to do.
-        Ok(_) | Err(_) => {}
-    }
+/// while it is `true`, every user-installed extension stays inactive whatever
+/// `enabled-extensions` says. We don't flip it automatically — it affects all
+/// of the user's extensions — but report it with the exact fix.
+fn user_extensions_globally_disabled(runner: &dyn CommandRunner) -> Result<bool> {
+    let value = gsettings_get(runner, DISABLE_USER_EXTENSIONS_KEY)?;
+    // gsettings prints the boolean as `true`/`false` with a trailing newline.
+    Ok(value.trim() == "true")
 }
 
-/// Returns true when `gsettings get ... disable-user-extensions` reports the
-/// global kill-switch is on. gsettings prints the boolean as `true`/`false`
-/// with a trailing newline.
-fn user_extensions_globally_disabled(gsettings_value: &str) -> bool {
-    gsettings_value.trim() == "true"
+/// Add the extension to `enabled-extensions` and drop it from
+/// `disabled-extensions` (which takes precedence) — what
+/// `gnome-extensions enable` does, but also for an extension the running
+/// shell has not discovered yet, where `gnome-extensions enable` refuses and
+/// saves nothing.
+fn enable_in_settings(runner: &dyn CommandRunner) -> Result<()> {
+    let mut enabled = gsettings_get_strv(runner, ENABLED_EXTENSIONS_KEY)?;
+    if !enabled.iter().any(|uuid| uuid == EXTENSION_UUID) {
+        enabled.push(EXTENSION_UUID.to_string());
+        gsettings_set_strv(runner, ENABLED_EXTENSIONS_KEY, &enabled)?;
+        // Without a session bus, gsettings falls back to an in-memory backend
+        // that saves nothing yet exits successfully, so read the value back.
+        anyhow::ensure!(
+            gsettings_get_strv(runner, ENABLED_EXTENSIONS_KEY)?
+                .iter()
+                .any(|uuid| uuid == EXTENSION_UUID),
+            "GNOME did not save {SHELL_SCHEMA} {ENABLED_EXTENSIONS_KEY}. {MANUAL_ENABLE_HINT}"
+        );
+    }
+
+    let disabled = gsettings_get_strv(runner, DISABLED_EXTENSIONS_KEY)?;
+    if disabled.iter().any(|uuid| uuid == EXTENSION_UUID) {
+        let remaining: Vec<String> = disabled
+            .into_iter()
+            .filter(|uuid| uuid != EXTENSION_UUID)
+            .collect();
+        gsettings_set_strv(runner, DISABLED_EXTENSIONS_KEY, &remaining)?;
+    }
+    Ok(())
+}
+
+fn gsettings_get(runner: &dyn CommandRunner, key: &str) -> Result<String> {
+    let output = runner
+        .run("gsettings", &["get", SHELL_SCHEMA, key])
+        .with_context(|| format!("Failed to run gsettings. {MANUAL_ENABLE_HINT}"))?;
+    anyhow::ensure!(
+        output.success,
+        "gsettings could not read {SHELL_SCHEMA} {key}: {}. {MANUAL_ENABLE_HINT}",
+        output.stderr.trim()
+    );
+    Ok(output.stdout)
+}
+
+fn gsettings_get_strv(runner: &dyn CommandRunner, key: &str) -> Result<Vec<String>> {
+    let raw = gsettings_get(runner, key)?;
+    parse_strv(&raw).with_context(|| {
+        format!(
+            "Unexpected value for {SHELL_SCHEMA} {key}: {}. {MANUAL_ENABLE_HINT}",
+            raw.trim()
+        )
+    })
+}
+
+fn gsettings_set_strv(runner: &dyn CommandRunner, key: &str, values: &[String]) -> Result<()> {
+    let value = format_strv(values);
+    let output = runner
+        .run("gsettings", &["set", SHELL_SCHEMA, key, &value])
+        .with_context(|| format!("Failed to run gsettings. {MANUAL_ENABLE_HINT}"))?;
+    anyhow::ensure!(
+        output.success,
+        "gsettings could not write {SHELL_SCHEMA} {key}: {}. {MANUAL_ENABLE_HINT}",
+        output.stderr.trim()
+    );
+    Ok(())
+}
+
+/// Parse the GVariant text form of a string list as printed by `gsettings get`
+/// (`['a@b', 'c@d']`, or `@as []` when empty). Extension UUIDs never contain
+/// quotes, commas or backslashes; anything else is rejected rather than
+/// guessed, so the setting is never rewritten from a misread value.
+fn parse_strv(raw: &str) -> Option<Vec<String>> {
+    let raw = raw.trim();
+    let list = raw.strip_prefix("@as ").unwrap_or(raw);
+    let items = list.strip_prefix('[')?.strip_suffix(']')?.trim();
+    if items.is_empty() {
+        return Some(Vec::new());
+    }
+    items.split(',').map(|item| unquote(item.trim())).collect()
+}
+
+fn unquote(item: &str) -> Option<String> {
+    let body = ['\'', '"'].into_iter().find_map(|quote| {
+        item.strip_prefix(quote)
+            .and_then(|rest| rest.strip_suffix(quote))
+    })?;
+    (!body.contains(['\'', '"', '\\'])).then(|| body.to_string())
+}
+
+/// Inverse of [`parse_strv`] for values it accepted.
+fn format_strv(values: &[String]) -> String {
+    let quoted: Vec<String> = values.iter().map(|value| format!("'{value}'")).collect();
+    format!("[{}]", quoted.join(", "))
+}
+
+/// Write the extension files and compile its schema. Returns whether any file
+/// content changed.
+fn install_extension_files(runner: &dyn CommandRunner) -> Result<bool> {
+    let extension_dir = get_extension_dir()?;
+    let code_changed = write_extension_files(&extension_dir)?;
+    compile_schemas(runner, &extension_dir.join("schemas"))?;
+    Ok(code_changed)
+}
+
+fn compile_schemas(runner: &dyn CommandRunner, schemas_dir: &Path) -> Result<()> {
+    let schemas_dir = schemas_dir.to_str().with_context(|| {
+        format!(
+            "Extension schema path is not valid UTF-8: {}. Set XDG_DATA_HOME to a UTF-8 path",
+            schemas_dir.display()
+        )
+    })?;
+    let output = runner
+        .run("glib-compile-schemas", &[schemas_dir])
+        .context(
+            "glib-compile-schemas not found. Install glib-2.0 development tools (e.g., libglib2.0-dev on Debian/Ubuntu)",
+        )?;
+    anyhow::ensure!(
+        output.success,
+        "glib-compile-schemas failed: {}. Is glib-2.0 installed?",
+        output.stderr.trim()
+    );
+    Ok(())
 }
 
 /// Write the embedded extension files into `extension_dir`, creating it.
-fn write_extension_files(extension_dir: &Path) -> Result<()> {
+/// Returns whether any file content changed.
+fn write_extension_files(extension_dir: &Path) -> Result<bool> {
     let schemas_dir = extension_dir.join("schemas");
     fs::create_dir_all(&schemas_dir).context("Failed to create extension directories")?;
 
-    fs::write(extension_dir.join("extension.js"), EXTENSION_JS)
-        .context("Failed to write extension.js")?;
+    let files = [
+        (extension_dir.join("extension.js"), EXTENSION_JS),
+        (extension_dir.join("metadata.json"), METADATA_JSON),
+        (extension_dir.join("stylesheet.css"), STYLESHEET_CSS),
+        (
+            schemas_dir.join("org.gnome.shell.extensions.voicsh.gschema.xml"),
+            GSCHEMA_XML,
+        ),
+    ];
+    let mut changed = false;
+    for (path, content) in &files {
+        changed |= write_if_changed(path, content)?;
+    }
+    Ok(changed)
+}
 
-    fs::write(extension_dir.join("metadata.json"), METADATA_JSON)
-        .context("Failed to write metadata.json")?;
-
-    fs::write(extension_dir.join("stylesheet.css"), STYLESHEET_CSS)
-        .context("Failed to write stylesheet.css")?;
-
-    fs::write(
-        schemas_dir.join("org.gnome.shell.extensions.voicsh.gschema.xml"),
-        GSCHEMA_XML,
-    )
-    .context("Failed to write gschema.xml")?;
-
-    Ok(())
+/// Write `content` to `path` unless it already holds exactly that. Returns
+/// whether it wrote. An unreadable file counts as changed; the write then
+/// reports any real problem.
+fn write_if_changed(path: &Path, content: &str) -> Result<bool> {
+    if fs::read_to_string(path).is_ok_and(|existing| existing == content) {
+        return Ok(false);
+    }
+    fs::write(path, content).with_context(|| format!("Failed to write {}", path.display()))?;
+    Ok(true)
 }
 
 /// Migration: remove the old `voicsh@voicsh.dev` extension directory.
@@ -193,6 +498,8 @@ fn extensions_dir_from(env: impl Fn(&str) -> Option<String>) -> Option<PathBuf> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::collections::{HashMap, VecDeque};
 
     #[test]
     fn test_embedded_extension_js_not_empty() {
@@ -230,19 +537,6 @@ mod tests {
     #[test]
     fn test_embedded_gschema_contains_key() {
         assert!(GSCHEMA_XML.contains("toggle-shortcut"));
-    }
-
-    #[test]
-    fn test_user_extensions_globally_disabled_parses_gsettings_output() {
-        // gsettings emits the boolean with a trailing newline.
-        assert!(user_extensions_globally_disabled("true\n"));
-        assert!(user_extensions_globally_disabled("true"));
-        assert!(!user_extensions_globally_disabled("false\n"));
-        assert!(!user_extensions_globally_disabled("false"));
-        // Unexpected output is treated as "not disabled" so install never
-        // clobbers the setting on a guess.
-        assert!(!user_extensions_globally_disabled(""));
-        assert!(!user_extensions_globally_disabled("nonsense"));
     }
 
     #[test]
@@ -318,7 +612,9 @@ mod tests {
         let extension_dir = temp_dir.path().join(EXTENSION_UUID);
         let schemas_dir = extension_dir.join("schemas");
 
-        write_extension_files(&extension_dir).expect("Failed to write extension files");
+        let changed =
+            write_extension_files(&extension_dir).expect("Failed to write extension files");
+        assert!(changed, "a fresh install writes new files");
 
         let written_js =
             fs::read_to_string(extension_dir.join("extension.js")).expect("Failed to read file");
@@ -336,5 +632,475 @@ mod tests {
             fs::read_to_string(schemas_dir.join("org.gnome.shell.extensions.voicsh.gschema.xml"))
                 .expect("Failed to read file");
         assert_eq!(written_gschema, GSCHEMA_XML);
+    }
+
+    #[test]
+    fn write_extension_files_reports_unchanged_reinstall_and_changed_code() {
+        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let extension_dir = temp_dir.path().join(EXTENSION_UUID);
+        write_extension_files(&extension_dir).expect("first install");
+
+        let reinstall = write_extension_files(&extension_dir).expect("reinstall");
+        assert!(
+            !reinstall,
+            "identical files must not count as a code change"
+        );
+
+        fs::write(extension_dir.join("extension.js"), "// older version")
+            .expect("Failed to write older file");
+        let upgrade = write_extension_files(&extension_dir).expect("upgrade");
+        assert!(upgrade, "differing files must count as a code change");
+        assert_eq!(
+            fs::read_to_string(extension_dir.join("extension.js")).expect("Failed to read file"),
+            EXTENSION_JS
+        );
+    }
+
+    // --- Command runner fake ---
+
+    enum Reply {
+        Output(CommandOutput),
+        NotFound,
+    }
+
+    fn ok(stdout: &str) -> Reply {
+        Reply::Output(CommandOutput {
+            success: true,
+            stdout: stdout.to_string(),
+            stderr: String::new(),
+        })
+    }
+
+    fn fail(stderr: &str) -> Reply {
+        Reply::Output(CommandOutput {
+            success: false,
+            stdout: String::new(),
+            stderr: stderr.to_string(),
+        })
+    }
+
+    /// Answers each command line from a script; the last scripted reply for a
+    /// command repeats. Unscripted commands fail the test.
+    #[derive(Default)]
+    struct FakeRunner {
+        replies: RefCell<HashMap<String, VecDeque<Reply>>>,
+        calls: RefCell<Vec<String>>,
+    }
+
+    impl FakeRunner {
+        fn on(self, command_line: &str, replies: Vec<Reply>) -> Self {
+            self.replies
+                .borrow_mut()
+                .insert(command_line.to_string(), replies.into());
+            self
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.borrow().clone()
+        }
+    }
+
+    impl CommandRunner for FakeRunner {
+        fn run(&self, program: &str, args: &[&str]) -> std::io::Result<CommandOutput> {
+            let command_line = std::iter::once(program)
+                .chain(args.iter().copied())
+                .collect::<Vec<_>>()
+                .join(" ");
+            self.calls.borrow_mut().push(command_line.clone());
+            let mut replies = self.replies.borrow_mut();
+            let queue = replies
+                .get_mut(&command_line)
+                .unwrap_or_else(|| panic!("unscripted command: {command_line}"));
+            let reply = if queue.len() > 1 {
+                queue.pop_front()
+            } else {
+                queue.front().map(|reply| match reply {
+                    Reply::Output(output) => Reply::Output(output.clone()),
+                    Reply::NotFound => Reply::NotFound,
+                })
+            };
+            match reply {
+                Some(Reply::Output(output)) => Ok(output),
+                Some(Reply::NotFound) | None => Err(std::io::ErrorKind::NotFound.into()),
+            }
+        }
+    }
+
+    const INFO: &str = "gnome-extensions info voicsh@voic.sh";
+    const GET_KILL_SWITCH: &str = "gsettings get org.gnome.shell disable-user-extensions";
+    const GET_ENABLED: &str = "gsettings get org.gnome.shell enabled-extensions";
+    const GET_DISABLED: &str = "gsettings get org.gnome.shell disabled-extensions";
+
+    fn info(state: &str) -> Reply {
+        ok(&format!(
+            "voicsh@voic.sh\n  Name: voicsh\n  Enabled: Yes\n  State: {state}\n"
+        ))
+    }
+
+    /// Settings with voicsh already enabled and nothing disabled.
+    fn settled_settings() -> FakeRunner {
+        FakeRunner::default()
+            .on(GET_KILL_SWITCH, vec![ok("false\n")])
+            .on(GET_ENABLED, vec![ok("['voicsh@voic.sh']\n")])
+            .on(GET_DISABLED, vec![ok("@as []\n")])
+    }
+
+    fn no_pause() {}
+
+    // --- query_extension ---
+
+    #[test]
+    fn query_extension_reads_state_of_discovered_extension() {
+        let runner = FakeRunner::default().on(INFO, vec![info("ACTIVE")]);
+        assert_eq!(
+            query_extension(&runner),
+            ShellView::Discovered(ExtensionState::Active)
+        );
+    }
+
+    #[test]
+    fn query_extension_detects_extension_unknown_to_running_shell() {
+        let runner = FakeRunner::default().on(
+            INFO,
+            vec![fail("Extension “voicsh@voic.sh” doesn't exist\n")],
+        );
+        assert_eq!(query_extension(&runner), ShellView::Undiscovered);
+    }
+
+    #[test]
+    fn query_extension_without_shell_is_unreachable() {
+        let silent_failure = FakeRunner::default().on(INFO, vec![fail("")]);
+        assert_eq!(query_extension(&silent_failure), ShellView::Unreachable);
+
+        let tool_missing = FakeRunner::default().on(INFO, vec![Reply::NotFound]);
+        assert_eq!(query_extension(&tool_missing), ShellView::Unreachable);
+    }
+
+    #[test]
+    fn parse_info_state_maps_gnome_extensions_labels() {
+        let state_of = |label: &str| parse_info_state(&format!("x\n  State: {label}\n"));
+        assert_eq!(state_of("ACTIVE"), ExtensionState::Active);
+        assert_eq!(state_of("INITIALIZED"), ExtensionState::Initialized);
+        assert_eq!(
+            state_of("ERROR"),
+            ExtensionState::Failed("ERROR".to_string())
+        );
+        assert_eq!(
+            state_of("OUT OF DATE"),
+            ExtensionState::Failed("OUT OF DATE".to_string())
+        );
+        assert_eq!(
+            state_of("ACTIVATING"),
+            ExtensionState::Other("ACTIVATING".to_string())
+        );
+        assert_eq!(
+            parse_info_state("voicsh@voic.sh\n  Name: voicsh\n"),
+            ExtensionState::Other("UNKNOWN".to_string())
+        );
+    }
+
+    // --- parse_strv / format_strv ---
+
+    #[test]
+    fn parse_strv_reads_gsettings_lists() {
+        assert_eq!(
+            parse_strv("['voicsh@voic.sh', 'ubuntu-appindicators@ubuntu.com']\n"),
+            Some(vec![
+                "voicsh@voic.sh".to_string(),
+                "ubuntu-appindicators@ubuntu.com".to_string()
+            ])
+        );
+        assert_eq!(parse_strv("@as []\n"), Some(Vec::new()));
+        assert_eq!(parse_strv("[]"), Some(Vec::new()));
+        assert_eq!(parse_strv("[\"a@b\"]"), Some(vec!["a@b".to_string()]));
+    }
+
+    #[test]
+    fn parse_strv_rejects_unexpected_values() {
+        assert_eq!(parse_strv(""), None);
+        assert_eq!(parse_strv("nonsense"), None);
+        assert_eq!(parse_strv("['unterminated]"), None);
+        assert_eq!(parse_strv(r"['esc\'aped']"), None);
+        assert_eq!(parse_strv("[bare]"), None);
+    }
+
+    #[test]
+    fn format_strv_round_trips_through_parse_strv() {
+        let values = vec!["a@b".to_string(), "voicsh@voic.sh".to_string()];
+        let formatted = format_strv(&values);
+        assert_eq!(formatted, "['a@b', 'voicsh@voic.sh']");
+        assert_eq!(parse_strv(&formatted), Some(values));
+        assert_eq!(format_strv(&[]), "[]");
+    }
+
+    // --- activate ---
+
+    #[test]
+    fn new_install_is_enabled_in_settings_and_needs_shell_restart() {
+        let runner = FakeRunner::default()
+            .on(GET_KILL_SWITCH, vec![ok("false\n")])
+            .on(
+                GET_ENABLED,
+                vec![ok("['other@x']\n"), ok("['other@x', 'voicsh@voic.sh']\n")],
+            )
+            .on(
+                "gsettings set org.gnome.shell enabled-extensions ['other@x', 'voicsh@voic.sh']",
+                vec![ok("")],
+            )
+            .on(GET_DISABLED, vec![ok("@as []\n")]);
+
+        let activation = activate(&runner, &ShellView::Undiscovered, true, &no_pause)
+            .expect("activation should succeed");
+
+        assert_eq!(
+            activation,
+            Activation::AfterShellRestart(RestartReason::NewInstall)
+        );
+        assert!(
+            runner.calls().iter().all(|call| call != INFO),
+            "an undiscovered extension cannot become active, so the shell is not polled"
+        );
+    }
+
+    #[test]
+    fn enabling_removes_extension_from_disabled_list() {
+        let runner = settled_settings()
+            .on(
+                GET_DISABLED,
+                vec![ok("['ding@rastersoft.com', 'voicsh@voic.sh']\n")],
+            )
+            .on(
+                "gsettings set org.gnome.shell disabled-extensions ['ding@rastersoft.com']",
+                vec![ok("")],
+            )
+            .on(INFO, vec![info("ACTIVE")]);
+
+        let activation = activate(
+            &runner,
+            &ShellView::Discovered(ExtensionState::Other("INACTIVE".to_string())),
+            false,
+            &no_pause,
+        )
+        .expect("activation should succeed");
+
+        assert_eq!(activation, Activation::Active);
+        assert!(
+            runner.calls().contains(
+                &"gsettings set org.gnome.shell disabled-extensions ['ding@rastersoft.com']"
+                    .to_string()
+            ),
+            "voicsh must be dropped from disabled-extensions, which takes precedence"
+        );
+    }
+
+    #[test]
+    fn discovered_extension_is_activated_live() {
+        let pauses = Cell::new(0);
+        let runner = settled_settings().on(
+            INFO,
+            vec![info("INITIALIZED"), info("ACTIVATING"), info("ACTIVE")],
+        );
+
+        let activation = activate(
+            &runner,
+            &ShellView::Discovered(ExtensionState::Initialized),
+            true,
+            &|| pauses.set(pauses.get() + 1),
+        )
+        .expect("activation should succeed");
+
+        assert_eq!(activation, Activation::Active);
+        assert_eq!(pauses.get(), 2, "one pause between each of the three polls");
+    }
+
+    #[test]
+    fn already_active_unchanged_extension_reports_active_without_writes() {
+        let runner = settled_settings().on(INFO, vec![info("ACTIVE")]);
+
+        let activation = activate(
+            &runner,
+            &ShellView::Discovered(ExtensionState::Active),
+            false,
+            &no_pause,
+        )
+        .expect("activation should succeed");
+
+        assert_eq!(activation, Activation::Active);
+        assert!(
+            runner
+                .calls()
+                .iter()
+                .all(|call| !call.starts_with("gsettings set")),
+            "settings already enabled must not be rewritten"
+        );
+    }
+
+    #[test]
+    fn updated_code_of_loaded_extension_needs_shell_restart() {
+        let runner = settled_settings();
+
+        let activation = activate(
+            &runner,
+            &ShellView::Discovered(ExtensionState::Active),
+            true,
+            &no_pause,
+        )
+        .expect("activation should succeed");
+
+        assert_eq!(
+            activation,
+            Activation::AfterShellRestart(RestartReason::CodeUpdated)
+        );
+    }
+
+    #[test]
+    fn unreachable_shell_is_enabled_for_next_login() {
+        let runner = settled_settings();
+
+        let activation = activate(&runner, &ShellView::Unreachable, true, &no_pause)
+            .expect("activation should succeed");
+
+        assert_eq!(
+            activation,
+            Activation::AfterShellRestart(RestartReason::ShellUnreachable)
+        );
+    }
+
+    #[test]
+    fn extension_error_is_reported_as_failed() {
+        let runner = settled_settings().on(INFO, vec![info("ERROR")]);
+
+        let activation = activate(
+            &runner,
+            &ShellView::Discovered(ExtensionState::Initialized),
+            false,
+            &no_pause,
+        )
+        .expect("activation should succeed");
+
+        assert_eq!(activation, Activation::Failed("ERROR".to_string()));
+    }
+
+    #[test]
+    fn activation_that_never_settles_is_pending_after_polling_budget() {
+        let pauses = Cell::new(0);
+        let runner = settled_settings().on(INFO, vec![info("ACTIVATING")]);
+
+        let activation = activate(
+            &runner,
+            &ShellView::Discovered(ExtensionState::Initialized),
+            false,
+            &|| pauses.set(pauses.get() + 1),
+        )
+        .expect("activation should succeed");
+
+        assert_eq!(activation, Activation::Pending("ACTIVATING".to_string()));
+        assert_eq!(pauses.get(), ACTIVATION_POLLS - 1);
+        assert_eq!(
+            runner.calls().iter().filter(|call| *call == INFO).count(),
+            ACTIVATION_POLLS
+        );
+    }
+
+    #[test]
+    fn kill_switch_blocks_activation_but_extension_is_still_enabled() {
+        let runner = settled_settings()
+            .on(GET_KILL_SWITCH, vec![ok("true\n")])
+            .on(
+                GET_ENABLED,
+                vec![ok("@as []\n"), ok("['voicsh@voic.sh']\n")],
+            )
+            .on(
+                "gsettings set org.gnome.shell enabled-extensions ['voicsh@voic.sh']",
+                vec![ok("")],
+            );
+
+        let activation = activate(
+            &runner,
+            &ShellView::Discovered(ExtensionState::Initialized),
+            false,
+            &no_pause,
+        )
+        .expect("activation should succeed");
+
+        assert_eq!(activation, Activation::BlockedByKillSwitch);
+        assert!(
+            runner.calls().contains(
+                &"gsettings set org.gnome.shell enabled-extensions ['voicsh@voic.sh']".to_string()
+            ),
+            "the extension must still be enabled so clearing the kill-switch activates it"
+        );
+    }
+
+    #[test]
+    fn unsaved_settings_fail_with_manual_enable_hint() {
+        // gsettings' in-memory fallback backend accepts the write but saves nothing.
+        let runner = settled_settings().on(GET_ENABLED, vec![ok("@as []\n")]).on(
+            "gsettings set org.gnome.shell enabled-extensions ['voicsh@voic.sh']",
+            vec![ok("")],
+        );
+
+        let error = activate(&runner, &ShellView::Unreachable, true, &no_pause)
+            .expect_err("an unsaved enable must fail");
+
+        assert_eq!(
+            error.to_string(),
+            format!("GNOME did not save org.gnome.shell enabled-extensions. {MANUAL_ENABLE_HINT}")
+        );
+    }
+
+    #[test]
+    fn unreadable_settings_fail_with_reason_and_hint() {
+        let runner = FakeRunner::default().on(
+            GET_KILL_SWITCH,
+            vec![fail("No such schema “org.gnome.shell”\n")],
+        );
+
+        let error = activate(&runner, &ShellView::Unreachable, true, &no_pause)
+            .expect_err("missing GNOME settings must fail");
+
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "gsettings could not read org.gnome.shell disable-user-extensions: \
+                 No such schema “org.gnome.shell”. {MANUAL_ENABLE_HINT}"
+            )
+        );
+    }
+
+    // --- compile_schemas ---
+
+    #[test]
+    fn compile_schemas_reports_compiler_error() {
+        let runner = FakeRunner::default().on(
+            "glib-compile-schemas /ext/schemas",
+            vec![fail("bad.xml: invalid key\n")],
+        );
+
+        let error = compile_schemas(&runner, Path::new("/ext/schemas"))
+            .expect_err("a failing compiler must fail the install");
+
+        assert_eq!(
+            error.to_string(),
+            "glib-compile-schemas failed: bad.xml: invalid key. Is glib-2.0 installed?"
+        );
+    }
+
+    // --- messages ---
+
+    #[test]
+    fn restart_messages_name_the_step_for_the_session_type() {
+        let new_install = Activation::AfterShellRestart(RestartReason::NewInstall);
+        assert_eq!(
+            new_install.message(false),
+            "Log out and back in to show the panel indicator: \
+             GNOME Shell discovers newly installed extensions only when it starts."
+        );
+        assert_eq!(
+            new_install.message(true),
+            "Restart GNOME Shell (Alt+F2, type r, Enter) or log out and back in to show the \
+             panel indicator: GNOME Shell discovers newly installed extensions only when it starts."
+        );
+        assert_eq!(Activation::Active.message(false), "Panel indicator active.");
     }
 }
