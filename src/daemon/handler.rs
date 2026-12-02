@@ -8,7 +8,9 @@ use crate::config::{Config, resolve_hallucination_filters, resolve_suspect_phras
 use crate::daemon::DaemonState;
 use crate::daemon::jobs::JobEntry;
 use crate::inject::focused_window::reset_detection_cache;
-use crate::ipc::protocol::{Command, DaemonEvent, JobState, Response, TextOrigin};
+use crate::ipc::protocol::{
+    Command, DaemonEvent, JOB_HEARTBEAT_INTERVAL, JobState, Response, TextOrigin,
+};
 use crate::ipc::server::{CommandHandler, write_response};
 use crate::pipeline::adaptive_chunker::AdaptiveChunkerConfig;
 use crate::pipeline::orchestrator::{Pipeline, PipelineConfig};
@@ -20,8 +22,6 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 const MAX_TRANSCRIBE_FILE_BYTES: u64 = 128 * 1024 * 1024;
-const FILE_TRANSCRIPTION_TIMEOUT: Duration = Duration::from_secs(120);
-const JOB_SUBSCRIBE_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 struct OperationGuard {
     busy: Arc<std::sync::atomic::AtomicBool>,
@@ -459,13 +459,26 @@ impl DaemonCommandHandler {
             }
         };
 
-        let result = handle.wait_for_result(FILE_TRANSCRIPTION_TIMEOUT);
-        let _ = handle.stop();
+        // A file pipeline ends on its own once the source is drained, so wait
+        // without a deadline (long files take long) and off the async runtime.
+        let finished = tokio::task::spawn_blocking(move || {
+            let result = handle.wait_for_result(Duration::MAX);
+            // The result was already taken, so stop() only joins the finished threads.
+            handle.stop();
+            result
+        })
+        .await;
 
-        match result {
-            Some(text) if !text.trim().is_empty() => Response::Transcription { text },
-            _ => Response::Ok {
+        match finished {
+            Ok(Some(text)) if !text.trim().is_empty() => Response::Transcription { text },
+            Ok(_) => Response::Ok {
                 message: "No speech detected".to_string(),
+            },
+            Err(e) => Response::Error {
+                message: format!(
+                    "File transcription of '{path}' stopped unexpectedly: {e}. \
+                     Check the daemon log: journalctl --user -u voicsh.service"
+                ),
             },
         }
     }
@@ -721,17 +734,28 @@ impl DaemonCommandHandler {
             return Ok(());
         }
 
+        // A subscriber that went away is detected by the failing heartbeat write.
+        let mut heartbeat = tokio::time::interval_at(
+            tokio::time::Instant::now() + JOB_HEARTBEAT_INTERVAL,
+            JOB_HEARTBEAT_INTERVAL,
+        );
         loop {
-            match tokio::time::timeout(JOB_SUBSCRIBE_IDLE_TIMEOUT, rx.changed()).await {
-                Ok(Ok(())) => {
+            tokio::select! {
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        return Ok(());
+                    }
                     let job = rx.borrow().clone();
                     write_response(writer, &Response::JobUpdate { job: job.clone() }).await?;
                     if job.state.is_terminal() {
                         return Ok(());
                     }
+                    heartbeat.reset();
                 }
-                Ok(Err(_closed)) => return Ok(()),
-                Err(_elapsed) => return Ok(()),
+                _ = heartbeat.tick() => {
+                    let job = rx.borrow().clone();
+                    write_response(writer, &Response::JobUpdate { job }).await?;
+                }
             }
         }
     }
@@ -1865,6 +1889,70 @@ mod tests {
         .expect("terminal subscription should close immediately");
 
         assert!(matches!(result, Some(Ok(()))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_job_stream_repeats_current_state_every_heartbeat_until_terminal() {
+        use tokio::io::AsyncBufReadExt;
+
+        let handler = create_file_test_handler();
+        // Submitted without a worker, so the job stays queued until the test finishes it.
+        let entry = handler
+            .state
+            .jobs
+            .submit(fixture_wav_path())
+            .await
+            .expect("submit job");
+        let (client, server) = tokio::net::UnixStream::pair().expect("unix stream pair");
+        let (_server_reader, mut writer) = server.into_split();
+        let stream_handler = handler.clone();
+        let stream_entry = Arc::clone(&entry);
+        let stream = tokio::spawn(async move {
+            stream_handler
+                .stream_job_updates(&mut writer, stream_entry, true)
+                .await
+        });
+
+        let mut lines = tokio::io::BufReader::new(client).lines();
+        let started = tokio::time::Instant::now();
+        let mut next_update = async || {
+            let line = lines.next_line().await.expect("read").expect("line");
+            match Response::from_json(&line).expect("json") {
+                Response::JobUpdate { job } => (started.elapsed(), job.state, job.text),
+                other => panic!("expected job_update, got {other:?}"),
+            }
+        };
+
+        assert_eq!(
+            next_update().await,
+            (Duration::ZERO, JobState::Queued, None)
+        );
+        assert_eq!(
+            next_update().await,
+            (JOB_HEARTBEAT_INTERVAL, JobState::Queued, None)
+        );
+        assert_eq!(
+            next_update().await,
+            (2 * JOB_HEARTBEAT_INTERVAL, JobState::Queued, None)
+        );
+
+        entry
+            .set_state(JobState::Done, Some("finished".to_string()), None)
+            .await;
+
+        assert_eq!(
+            next_update().await,
+            (
+                2 * JOB_HEARTBEAT_INTERVAL,
+                JobState::Done,
+                Some("finished".to_string())
+            )
+        );
+        stream
+            .await
+            .expect("stream task")
+            .expect("stream ends cleanly after the terminal update");
+        assert_eq!(lines.next_line().await.expect("read"), None);
     }
 
     #[tokio::test]
