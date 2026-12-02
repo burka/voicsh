@@ -81,7 +81,8 @@ src/
 │   └── fan_out.rs          # Parallel model comparison (--fan-out)
 ├── models/
 │   ├── catalog.rs          # Model metadata, backend (whisper / ONNX snapshot), English/multilingual variants
-│   └── download.rs         # Downloads + SHA-256 checks: ggml files to ~/.cache/voicsh, snapshots to the Hugging Face hub cache (feature: model-download)
+│   ├── checksum.rs         # SHA-256 verification of downloaded files; removes corrupt ones (models, correction, benchmark)
+│   └── download.rs         # Downloads + progress bar: ggml files to ~/.cache/voicsh, snapshots to the Hugging Face hub cache (feature: model-download)
 └── ipc/
     ├── protocol.rs         # JSON command/response types
     └── server.rs           # Unix socket IPC server

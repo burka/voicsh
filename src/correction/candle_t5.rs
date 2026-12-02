@@ -5,8 +5,8 @@
 
 use crate::correction::corrector::Corrector;
 use crate::error::{Result, VoicshError};
+use crate::models::checksum::verify_file_sha256;
 use crate::models::correction_catalog::CorrectionModelInfo;
-use crate::models::download::verify_file_sha256;
 
 use candle_core::{Device, Tensor};
 use candle_transformers::models::quantized_t5::{Config as T5Config, T5ForConditionalGeneration};
