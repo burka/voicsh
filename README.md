@@ -44,7 +44,7 @@ Mic/WAV → VAD → Chunker → Whisper → Post-processor → Text injection
 
 1. Audio captured via cpal (mic) or hound (WAV file)
 2. Voice activity detection splits speech into chunks
-3. whisper-rs transcribes each chunk locally
+3. whisper-rs (or Parakeet on ONNX Runtime) transcribes each chunk locally
 4. Text injected via xdg-desktop-portal (GNOME/KDE), wtype, or ydotool
 
 Pipe mode (`cat file.wav | voicsh`) skips injection and writes to stdout.
@@ -66,7 +66,7 @@ voicsh init                    # benchmark hardware, pick model, download
 voicsh install-gnome-extension # GNOME Shell panel indicator (optional)
 ```
 
-Other distros, GPU acceleration, and pipe-only builds: see [INSTALL.md](INSTALL.md).
+Other distros, GPU acceleration, and experimental error correction: see [INSTALL.md](INSTALL.md).
 
 ## Text injection
 

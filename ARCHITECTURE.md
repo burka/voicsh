@@ -3,7 +3,7 @@ title: Architecture
 weight: 3
 ---
 
-Wayland-only voice typing: audio capture → VAD → chunking → transcription (Whisper; optionally Parakeet/Nemotron) → text injection.
+Wayland-only voice typing: audio capture → VAD → chunking → transcription (Whisper or Parakeet) → text injection.
 
 ## Design Principles
 
@@ -81,7 +81,7 @@ src/
 │   └── fan_out.rs          # Parallel model comparison (--fan-out)
 ├── models/
 │   ├── catalog.rs          # Model metadata, backend (whisper / ONNX snapshot), English/multilingual variants
-│   └── download.rs         # HuggingFace download: ggml files and multi-file snapshot dirs, SHA verification (feature: model-download)
+│   └── download.rs         # Downloads + SHA-256 checks: ggml files to ~/.cache/voicsh, snapshots to the Hugging Face hub cache (feature: model-download)
 └── ipc/
     ├── protocol.rs         # JSON command/response types
     └── server.rs           # Unix socket IPC server
@@ -89,17 +89,7 @@ src/
 
 ## Feature Gates
 
-```toml
-default = ["full"]
-full    = ["whisper", "cpal-audio", "model-download", "cli", "portal"]
-cuda    = ["whisper-rs/cuda"]       # NVIDIA GPU
-vulkan  = ["whisper-rs/vulkan"]     # Cross-platform GPU
-hipblas = ["whisper-rs/hipblas"]    # AMD GPU
-openblas = ["whisper-rs/openblas"]  # CPU BLAS
-parakeet = ["dep:parakeet-rs", "dep:ort"]  # Parakeet TDT / Nemotron (ONNX Runtime, CPU)
-```
-
-Use `--no-default-features` for fast lib-only builds (skips whisper-rs compilation).
+`[features]` in `Cargo.toml` is the source of truth; `default = ["full"]`. Which sets are supported and tested: [DEVELOPMENT.md](DEVELOPMENT.md#feature-policy).
 
 ## Verbosity
 

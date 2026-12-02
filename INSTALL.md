@@ -26,13 +26,12 @@ For the authoritative list, see [`test-containers/Dockerfile.vulkan`](test-conta
 cargo install voicsh
 ```
 
-### Pipe-only build (no microphone)
+This installs everything (Whisper and Parakeet speech recognition, microphone, portal). The build fetches a prebuilt ONNX Runtime; for offline builds see [DEVELOPMENT.md](DEVELOPMENT.md#parakeet-backend).
 
-Skip the ALSA dependency if you only need WAV-to-text:
+Error correction is experimental and opt-in:
 
 ```bash
-cargo install voicsh \
-    --no-default-features --features cli,portal,model-download
+cargo install voicsh --features error-correction,symspell
 ```
 
 ## GPU acceleration

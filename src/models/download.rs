@@ -1,20 +1,23 @@
 //! Model download and installation management.
 //!
-//! Handles downloading catalog models from HuggingFace, verifying their integrity,
-//! and storing them in the user's cache directory: Whisper models as one
-//! `ggml-{name}.bin` file, snapshot models (Parakeet TDT, Nemotron) as a
-//! `{name}/` directory.
+//! Whisper models are single `ggml-{name}.bin` files in [`models_dir`].
+//! Snapshot models (Parakeet TDT) live in the standard Hugging Face hub cache
+//! ([`hub_cache_dir`]), so the `hf` tool and other Hugging Face clients share
+//! them with voicsh. Every file is checked against the SHA-256 pinned in the
+//! catalog.
 
 use crate::error::{Result, VoicshError};
-use crate::models::catalog::{HfSnapshot, ModelInfo, get_model};
+use crate::models::catalog::{HfSnapshot, ModelFile, ModelInfo, get_model, resolve_name};
 use futures_util::StreamExt;
+use hf_hub::progress::{DownloadEvent, ProgressEvent, ProgressHandler};
 use indicatif::{ProgressBar, ProgressStyle};
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
+use std::time::UNIX_EPOCH;
 
 /// Shared HTTP client — reuses TLS sessions across all requests.
 /// Configured with timeouts and HTTPS-only enforcement.
@@ -28,24 +31,47 @@ pub(crate) static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         .expect("HTTP client configuration is valid")
 });
 
-/// Get the directory where models are stored.
-///
-/// Uses `~/.cache/voicsh/models/` on Linux/Unix.
-pub fn models_dir() -> PathBuf {
+/// voicsh's own cache directory: `~/.cache/voicsh/` on Linux/Unix.
+fn voicsh_cache_dir() -> PathBuf {
     dirs::cache_dir()
         .unwrap_or_else(|| PathBuf::from(".cache"))
         .join("voicsh")
-        .join("models")
+}
+
+/// Get the directory where Whisper models are stored.
+///
+/// Uses `~/.cache/voicsh/models/` on Linux/Unix.
+pub fn models_dir() -> PathBuf {
+    voicsh_cache_dir().join("models")
 }
 
 /// Get the directory where dictionaries are stored.
 ///
 /// Uses `~/.cache/voicsh/dictionaries/` on Linux/Unix.
 pub fn dictionaries_dir() -> PathBuf {
-    dirs::cache_dir()
-        .unwrap_or_else(|| PathBuf::from(".cache"))
-        .join("voicsh")
-        .join("dictionaries")
+    voicsh_cache_dir().join("dictionaries")
+}
+
+/// Where [`verify_snapshot`] records which snapshot installs it has hashed.
+fn verified_stamps_dir() -> PathBuf {
+    voicsh_cache_dir().join("verified")
+}
+
+/// The Hugging Face hub cache that holds snapshot models.
+///
+/// Resolved like the `hf` tool resolves it: `HF_HUB_CACHE`, then
+/// `HUGGINGFACE_HUB_CACHE`, then `$HF_HOME/hub` (default `~/.cache/huggingface/hub`).
+pub fn hub_cache_dir() -> PathBuf {
+    hf_hub::resolve_cache_dir()
+}
+
+/// Directory of `snapshot` inside `hub_cache`, in the hub cache layout:
+/// `models--{owner}--{name}/snapshots/{revision}`.
+pub fn snapshot_dir_in(hub_cache: &Path, snapshot: &HfSnapshot) -> PathBuf {
+    hub_cache
+        .join(format!("models--{}", snapshot.repo.replace('/', "--")))
+        .join("snapshots")
+        .join(snapshot.revision)
 }
 
 /// Get the full path for a dictionary file.
@@ -63,22 +89,120 @@ pub fn is_dictionary_installed(lang: &str) -> bool {
     dictionary_path(lang).exists()
 }
 
-/// Get the full path for a model: `ggml-{name}.bin` for Whisper and non-catalog
-/// names, `{name}/` for snapshot models (Parakeet TDT, Nemotron).
+/// Get the full path for a model: `ggml-{name}.bin` in [`models_dir`] for
+/// Whisper and non-catalog names, the snapshot directory in [`hub_cache_dir`]
+/// for snapshot models (Parakeet TDT).
 ///
 /// Always returns a path regardless of whether the model is in the catalog.
 /// The path may or may not exist on disk.
 pub fn model_path(name: &str) -> PathBuf {
-    let resolved = crate::models::catalog::resolve_name(name);
+    let resolved = resolve_name(name);
     match get_model(resolved).and_then(ModelInfo::snapshot) {
-        Some(_) => models_dir().join(resolved),
+        Some(snapshot) => snapshot_dir_in(&hub_cache_dir(), snapshot),
         None => models_dir().join(format!("ggml-{resolved}.bin")),
     }
 }
 
-/// Check if a model is installed.
+/// Check if a model is installed: its ggml file exists, or every pinned file
+/// of its snapshot is in the hub cache.
 pub fn is_model_installed(name: &str) -> bool {
-    model_path(name).exists()
+    let path = model_path(name);
+    match get_model(name).and_then(ModelInfo::snapshot) {
+        Some(snapshot) => missing_files(&path, snapshot).is_empty(),
+        None => path.exists(),
+    }
+}
+
+/// Files of `snapshot` that are not in `dir`.
+fn missing_files(dir: &Path, snapshot: &HfSnapshot) -> Vec<&'static ModelFile> {
+    snapshot
+        .files
+        .iter()
+        .filter(|file| !dir.join(file.name).is_file())
+        .collect()
+}
+
+/// Lowercase hex encoding of a digest.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// SHA-256 of the file at `path`, read in chunks.
+fn file_sha256(path: &Path) -> std::io::Result<String> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0; 1 << 20];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            return Ok(hex(&hasher.finalize()));
+        }
+        hasher.update(&buffer[..read]);
+    }
+}
+
+/// Remove a corrupt file. For a hub cache pointer, the blob it links to goes
+/// too, so the next download fetches fresh bytes instead of relinking them.
+fn remove_corrupt_file(path: &Path) {
+    let is_symlink = fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+    if is_symlink {
+        match fs::canonicalize(path) {
+            Ok(blob) => {
+                if let Err(e) = fs::remove_file(&blob) {
+                    eprintln!("voicsh: failed to remove corrupt {}: {e}", blob.display());
+                }
+            }
+            Err(e) => eprintln!("voicsh: failed to resolve {}: {e}", path.display()),
+        }
+    }
+    if let Err(e) = fs::remove_file(path) {
+        eprintln!("voicsh: failed to remove corrupt {}: {e}", path.display());
+    }
+}
+
+/// Compare the `actual` digest of `path` with the `expected` one (skipped when
+/// empty); on mismatch remove the file and report it.
+fn check_digest(path: &Path, expected: &str, actual: String) -> Result<()> {
+    if expected.is_empty() || actual == expected {
+        return Ok(());
+    }
+    remove_corrupt_file(path);
+    Err(VoicshError::ChecksumMismatch {
+        file: path.display().to_string(),
+        expected: expected.to_string(),
+        actual,
+    })
+}
+
+/// Verify the file at `path` against `expected_sha256` (skipped when empty).
+///
+/// On mismatch the file — and the blob behind a hub cache pointer — is removed.
+pub(crate) fn verify_file_sha256(path: &Path, expected_sha256: &str) -> Result<()> {
+    if expected_sha256.is_empty() {
+        return Ok(());
+    }
+    let actual = file_sha256(path).map_err(|e| {
+        VoicshError::Other(format!(
+            "Failed to read {} for its checksum: {e}",
+            path.display()
+        ))
+    })?;
+    check_digest(path, expected_sha256, actual)
+}
+
+/// Progress bar style shared by every download.
+fn download_bar(label: &str, total_bytes: u64) -> ProgressBar {
+    let bar = ProgressBar::new(total_bytes);
+    bar.set_style(
+        // SAFETY: hardcoded template string — always valid
+        #[allow(clippy::expect_used)]
+        ProgressStyle::default_bar()
+            .template("{spinner:.green} {msg} [{bar:40.cyan/blue}] {bytes}/{total_bytes} ({eta})")
+            .expect("hardcoded progress bar template")
+            .progress_chars("#>-"),
+    );
+    bar.set_message(label.to_string());
+    bar
 }
 
 /// Core download: fetch url, save to path, verify sha1 and/or sha256 if non-empty.
@@ -117,22 +241,7 @@ async fn download_to_path(
     }
 
     let total_size = response.content_length().unwrap_or(0);
-
-    // Set up progress bar
-    let pb = if progress {
-        let pb = ProgressBar::new(total_size);
-        pb.set_style(
-            // SAFETY: hardcoded template string — always valid
-            #[allow(clippy::expect_used)]
-            ProgressStyle::default_bar()
-                .template("{spinner:.green} [{bar:40.cyan/blue}] {bytes}/{total_bytes} ({eta})")
-                .expect("hardcoded progress bar template")
-                .progress_chars("#>-"),
-        );
-        Some(pb)
-    } else {
-        None
-    };
+    let pb = progress.then(|| download_bar(name, total_size));
 
     // Download with streaming and hash calculation
     let mut sha1_hasher = Sha1::new();
@@ -164,107 +273,194 @@ async fn download_to_path(
         pb.finish_with_message("Downloaded");
     }
 
-    // Verify SHA-1 checksum
-    if !sha1.is_empty() {
-        let calculated = sha1_hasher
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
-        if calculated != sha1 {
-            if let Err(e) = fs::remove_file(output_path) {
-                eprintln!("voicsh: failed to remove corrupted download: {e}");
-            }
-            return Err(VoicshError::ChecksumMismatch {
-                expected: sha1.to_string(),
-                actual: calculated,
-            });
-        }
-        if progress {
-            eprintln!("Checksum verified");
-        }
+    check_digest(output_path, sha1, hex(&sha1_hasher.finalize()))?;
+    check_digest(output_path, sha256, hex(&sha256_hasher.finalize()))?;
+    if progress && !(sha1.is_empty() && sha256.is_empty()) {
+        eprintln!("Checksum verified");
     }
-
-    // Verify SHA-256 checksum
-    if !sha256.is_empty() {
-        let calculated = sha256_hasher
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
-        if calculated != sha256 {
-            if let Err(e) = fs::remove_file(output_path) {
-                eprintln!("voicsh: failed to remove corrupted download: {e}");
-            }
-            return Err(VoicshError::ChecksumMismatch {
-                expected: sha256.to_string(),
-                actual: calculated,
-            });
-        }
-        if progress {
-            eprintln!("Checksum verified");
-        }
-    }
-
     Ok(())
 }
 
-/// Staging directory for a snapshot download: `.{name}.partial` next to `model_dir`.
-fn snapshot_staging_dir(model_dir: &Path) -> PathBuf {
-    let name = model_dir
-        .file_name()
-        .map(|n| n.to_string_lossy())
-        .unwrap_or_default();
-    model_dir.with_file_name(format!(".{name}.partial"))
+/// Drives an indicatif bar from hf-hub download events.
+struct DownloadBar(ProgressBar);
+
+impl ProgressHandler for DownloadBar {
+    fn on_progress(&self, event: &ProgressEvent) {
+        let ProgressEvent::Download(event) = event else {
+            return;
+        };
+        match event {
+            DownloadEvent::Start { total_bytes, .. } if *total_bytes > 0 => {
+                self.0.set_length(*total_bytes);
+            }
+            DownloadEvent::Progress { files } => {
+                for file in files {
+                    self.0.set_position(file.bytes_completed);
+                }
+            }
+            DownloadEvent::AggregateProgress {
+                bytes_completed, ..
+            } => self.0.set_position(*bytes_completed),
+            _ => {}
+        }
+    }
 }
 
-/// Download every file of `snapshot` into `model_dir`.
-///
-/// Files land in a staging directory first and are moved into place with a
-/// single rename, so `model_dir` only exists once every file is verified.
-async fn download_snapshot(
+/// Download `files` of `snapshot` into the hub cache at `hub_cache`.
+async fn fetch_snapshot_files(
     name: &str,
     snapshot: &HfSnapshot,
-    model_dir: &Path,
+    files: &[&ModelFile],
+    hub_cache: &Path,
     progress: bool,
 ) -> Result<()> {
-    let staging = snapshot_staging_dir(model_dir);
-    if staging.exists() {
-        fs::remove_dir_all(&staging).map_err(|e| VoicshError::ModelDownload {
-            message: format!(
-                "Failed to clear leftover partial download {}: {e}\n\
-                 Delete it manually and retry.",
-                staging.display()
-            ),
-        })?;
-    }
-
-    for file in snapshot.files {
-        download_to_path(
-            &format!("{name}/{}", file.name),
-            &snapshot.file_url(file.name),
-            "", // snapshot files are pinned by SHA-256 only
-            file.sha256,
-            file.size_mb,
-            &staging.join(file.name),
-            progress,
-        )
-        .await?;
-    }
-
-    fs::rename(&staging, model_dir).map_err(|e| VoicshError::ModelDownload {
+    let download_error = |e: hf_hub::HFError| VoicshError::ModelDownload {
         message: format!(
-            "Failed to move {} to {}: {e}",
-            staging.display(),
-            model_dir.display()
+            "{name} from {}: {e}\nCheck your network connection and run the command again.",
+            snapshot.repo
         ),
-    })
+    };
+    let client = hf_hub::HFClient::builder()
+        .cache_dir(hub_cache)
+        .build()
+        .map_err(download_error)?;
+    let (owner, repo_name) = hf_hub::split_id(snapshot.repo);
+    let repo = client.model(owner, repo_name);
+
+    if progress {
+        let size_mb: u32 = files.iter().map(|file| file.size_mb).sum();
+        eprintln!(
+            "Downloading {name} ({size_mb} MB) into {}...",
+            hub_cache.display()
+        );
+    }
+    for file in files {
+        let bar = progress.then(|| download_bar(file.name, u64::from(file.size_mb) * 1_000_000));
+        repo.download_file()
+            .filename(file.name)
+            .revision(snapshot.revision)
+            .maybe_progress(bar.clone().map(DownloadBar))
+            .send()
+            .await
+            .map_err(download_error)?;
+        if let Some(bar) = bar {
+            bar.finish();
+        }
+    }
+    Ok(())
 }
 
-/// Download a catalog model (Whisper file or snapshot directory).
+/// Install snapshot model `name` into the hub cache at `hub_cache` and verify it.
+///
+/// Files already in the cache — from an earlier install or another Hugging
+/// Face client — are adopted without downloading.
+async fn install_snapshot(
+    name: &str,
+    snapshot: &HfSnapshot,
+    hub_cache: &Path,
+    stamps: &Path,
+    progress: bool,
+) -> Result<PathBuf> {
+    let dir = snapshot_dir_in(hub_cache, snapshot);
+    let missing = missing_files(&dir, snapshot);
+    if missing.is_empty() {
+        if progress {
+            eprintln!("Found {name} in the Hugging Face cache: {}", dir.display());
+        }
+    } else {
+        fetch_snapshot_files(name, snapshot, &missing, hub_cache, progress).await?;
+    }
+    verify_snapshot_with_stamps(name, snapshot, &dir, stamps)?;
+    Ok(dir)
+}
+
+/// Check that `dir` holds every file of snapshot model `name` with its pinned SHA-256.
+///
+/// Hashing runs once per installed state; see [`verify_snapshot_with_stamps`].
+///
+/// # Errors
+/// Fails if a file is missing, unreadable, or doesn't match its checksum (the
+/// corrupt file is then removed).
+pub fn verify_snapshot(name: &str, snapshot: &HfSnapshot, dir: &Path) -> Result<()> {
+    verify_snapshot_with_stamps(name, snapshot, dir, &verified_stamps_dir())
+}
+
+/// Pinned checksum, size, modification time and resolved location of every
+/// file of `snapshot` in `dir`: changes whenever a file is replaced or relinked.
+fn snapshot_fingerprint(dir: &Path, snapshot: &HfSnapshot) -> std::io::Result<String> {
+    let lines = snapshot
+        .files
+        .iter()
+        .map(|file| {
+            let path = fs::canonicalize(dir.join(file.name))?;
+            let metadata = fs::metadata(&path)?;
+            let modified = metadata
+                .modified()?
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            Ok(format!(
+                "{} {} {modified} {}",
+                file.sha256,
+                metadata.len(),
+                path.display()
+            ))
+        })
+        .collect::<std::io::Result<Vec<_>>>()?;
+    Ok(lines.join("\n"))
+}
+
+/// [`verify_snapshot`] with the stamp directory as a parameter.
+///
+/// After hashing every file, the snapshot's fingerprint is stored as
+/// `{stamps}/{name}`. While the fingerprint still matches, later calls skip
+/// hashing, so loading a multi-GB model doesn't re-read it each time.
+fn verify_snapshot_with_stamps(
+    name: &str,
+    snapshot: &HfSnapshot,
+    dir: &Path,
+    stamps: &Path,
+) -> Result<()> {
+    if let Some(missing) = missing_files(dir, snapshot).first() {
+        return Err(VoicshError::Other(format!(
+            "Model '{name}' is incomplete: {} is missing.\n\
+             Install it: voicsh models install {name}",
+            dir.join(missing.name).display()
+        )));
+    }
+    let fingerprint = snapshot_fingerprint(dir, snapshot).map_err(|e| {
+        VoicshError::Other(format!(
+            "Failed to read model '{name}' in {}: {e}\n\
+             Reinstall it: voicsh models install {name}",
+            dir.display()
+        ))
+    })?;
+    let stamp = stamps.join(name);
+    if fs::read_to_string(&stamp).is_ok_and(|stored| stored == fingerprint) {
+        return Ok(());
+    }
+
+    let size_mb: u32 = snapshot.files.iter().map(|file| file.size_mb).sum();
+    eprintln!("Verifying {name} ({size_mb} MB, SHA-256, once per install)...");
+    for file in snapshot.files {
+        verify_file_sha256(&dir.join(file.name), file.sha256)?;
+    }
+    if let Err(e) = fs::create_dir_all(stamps).and_then(|()| fs::write(&stamp, &fingerprint)) {
+        eprintln!(
+            "voicsh: could not record the verification in {}: {e}; \
+             {name} will be verified again on next load",
+            stamp.display()
+        );
+    }
+    Ok(())
+}
+
+/// Download a catalog model: a Whisper file into [`models_dir`], or a
+/// snapshot into [`hub_cache_dir`].
 ///
 /// Only downloads models that are in the static catalog. Models not in the
-/// catalog are rejected to prevent unverified downloads.
+/// catalog are rejected to prevent unverified downloads. A snapshot already in
+/// the hub cache is adopted and verified instead of downloaded again.
 ///
 /// # Errors
 ///
@@ -274,6 +470,19 @@ async fn download_snapshot(
 /// - The SHA-1 or SHA-256 checksum doesn't match (if provided in catalog)
 /// - The file cannot be written
 pub async fn download_model(name: &str, progress: bool) -> Result<PathBuf> {
+    if let Some(info) = get_model(name)
+        && let Some(snapshot) = info.snapshot()
+    {
+        return install_snapshot(
+            info.name,
+            snapshot,
+            &hub_cache_dir(),
+            &verified_stamps_dir(),
+            progress,
+        )
+        .await;
+    }
+
     let path = model_path(name);
 
     if path.exists() {
@@ -303,21 +512,16 @@ pub async fn download_model(name: &str, progress: bool) -> Result<PathBuf> {
         }
     })?;
 
-    match info.snapshot() {
-        Some(snapshot) => download_snapshot(name, snapshot, &path, progress).await?,
-        None => {
-            download_to_path(
-                name,
-                &info.url(),
-                info.sha1,
-                info.sha256,
-                info.size_mb,
-                &path,
-                progress,
-            )
-            .await?
-        }
-    }
+    download_to_path(
+        name,
+        &info.url(),
+        info.sha1,
+        info.sha256,
+        info.size_mb,
+        &path,
+        progress,
+    )
+    .await?;
     if progress {
         eprintln!("Model installed to: {}", path.display());
     }
@@ -397,42 +601,41 @@ pub fn find_any_installed_model() -> Option<String> {
         .map(|m| m.name.to_string())
 }
 
-/// List all installed model names by scanning the models directory.
+/// List all installed model names.
 ///
 /// See [`installed_models_in`].
 pub fn list_installed_models() -> Vec<String> {
-    installed_models_in(&models_dir())
+    installed_models_in(&models_dir(), &hub_cache_dir())
 }
 
-/// List installed model names in `dir`, sorted.
+/// List installed model names, sorted.
 ///
-/// Discovers every `ggml-*.bin` file, not just catalog models (names are
-/// returned with the `ggml-` prefix and `.bin` suffix stripped), plus every
-/// catalog snapshot model whose `{name}/` directory exists.
-fn installed_models_in(dir: &Path) -> Vec<String> {
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(_) => return Vec::new(),
-    };
-
-    let mut names: Vec<String> = entries
-        .filter_map(|entry| {
-            let entry = entry.ok()?;
-            let name = entry.file_name();
-            let name = name.to_str()?;
-            let model = name.strip_prefix("ggml-")?.strip_suffix(".bin")?;
-            if entry.path().is_file() {
-                Some(model.to_string())
-            } else {
-                None
-            }
+/// Discovers every `ggml-*.bin` file in `models_dir`, not just catalog models
+/// (names are returned with the `ggml-` prefix and `.bin` suffix stripped),
+/// plus every catalog snapshot model whose files are all in `hub_cache`.
+fn installed_models_in(models_dir: &Path, hub_cache: &Path) -> Vec<String> {
+    // A missing models directory just means no Whisper model is installed.
+    let mut names: Vec<String> = fs::read_dir(models_dir)
+        .map(|entries| {
+            entries
+                .filter_map(|entry| {
+                    let entry = entry.ok()?;
+                    let name = entry.file_name();
+                    let model = name.to_str()?.strip_prefix("ggml-")?.strip_suffix(".bin")?;
+                    entry.path().is_file().then(|| model.to_string())
+                })
+                .collect()
         })
-        .collect();
+        .unwrap_or_default();
 
     names.extend(
         crate::models::catalog::list_models()
             .iter()
-            .filter(|m| m.snapshot().is_some() && dir.join(m.name).is_dir())
+            .filter(|m| {
+                m.snapshot().is_some_and(|snapshot| {
+                    missing_files(&snapshot_dir_in(hub_cache, snapshot), snapshot).is_empty()
+                })
+            })
             .map(|m| m.name.to_string()),
     );
 
@@ -543,44 +746,295 @@ mod tests {
             .filter(|m| m.snapshot().is_none())
     }
 
+    // ── Hugging Face hub cache ────────────────────────────────────────────
+
+    const SHA256_ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    const SHA256_HELLO: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+
+    /// Two-file snapshot of a repository that doesn't exist: any network
+    /// access would fail, so passing tests prove the cache was used.
+    const TEST_SNAPSHOT: HfSnapshot = HfSnapshot {
+        repo: "voicsh-test/no-such-repo",
+        revision: "0123456789abcdef0123456789abcdef01234567",
+        files: &[
+            ModelFile {
+                name: "model.onnx",
+                size_mb: 1,
+                sha256: SHA256_ABC,
+            },
+            ModelFile {
+                name: "vocab.txt",
+                size_mb: 1,
+                sha256: SHA256_HELLO,
+            },
+        ],
+    };
+
+    /// Lay out `contents` (one per file of `snapshot`) the way the `hf` tool
+    /// does: content-addressed blobs, a ref, and relative snapshot symlinks.
+    fn seed_hub_cache(hub_cache: &Path, snapshot: &HfSnapshot, contents: &[&[u8]]) -> PathBuf {
+        let repo_dir = hub_cache.join(format!("models--{}", snapshot.repo.replace('/', "--")));
+        let snapshot_dir = repo_dir.join("snapshots").join(snapshot.revision);
+        fs::create_dir_all(repo_dir.join("blobs")).unwrap();
+        fs::create_dir_all(repo_dir.join("refs")).unwrap();
+        fs::create_dir_all(&snapshot_dir).unwrap();
+        fs::write(repo_dir.join("refs").join("main"), snapshot.revision).unwrap();
+        for (file, content) in snapshot.files.iter().zip(contents) {
+            let etag = format!("etag-{}", file.name);
+            fs::write(repo_dir.join("blobs").join(&etag), content).unwrap();
+            std::os::unix::fs::symlink(
+                Path::new("../../blobs").join(&etag),
+                snapshot_dir.join(file.name),
+            )
+            .unwrap();
+        }
+        snapshot_dir
+    }
+
+    fn blob_path(snapshot_dir: &Path, file: &str) -> PathBuf {
+        fs::canonicalize(snapshot_dir.join(file)).unwrap()
+    }
+
     #[test]
-    fn test_model_path_for_snapshot_model_is_named_directory() {
-        for name in ["parakeet-tdt-0.6b-v3", "nemotron-3.5-asr-0.6b"] {
-            assert_eq!(model_path(name), models_dir().join(name));
+    fn test_snapshot_dir_in_uses_hub_cache_layout() {
+        let snapshot = get_model("parakeet-ultra-0.6b-int8")
+            .and_then(ModelInfo::snapshot)
+            .unwrap();
+
+        assert_eq!(
+            snapshot_dir_in(Path::new("/hf/hub"), snapshot),
+            Path::new(
+                "/hf/hub/models--wothers--parakeet-tdt-0.6b-ultra-onnx-int8/snapshots/\
+                 94623be6449a7beb0ea62b85104d3be45b93ed9e"
+            )
+        );
+    }
+
+    #[test]
+    fn test_model_path_for_snapshot_model_is_hub_cache_snapshot_dir() {
+        for name in ["parakeet-tdt-0.6b-v3", "parakeet-ultra-0.6b-int8"] {
+            let snapshot = get_model(name).and_then(ModelInfo::snapshot).unwrap();
+            assert_eq!(
+                model_path(name),
+                snapshot_dir_in(&hub_cache_dir(), snapshot)
+            );
+        }
+    }
+
+    /// hf-hub resolves a cached file to the same path `snapshot_dir_in` names,
+    /// so voicsh and other Hugging Face clients see the same files.
+    #[tokio::test]
+    async fn test_snapshot_dir_in_matches_hf_hub_cache_lookup() {
+        let hub = tempfile::tempdir().unwrap();
+        let snapshot_dir = seed_hub_cache(hub.path(), &TEST_SNAPSHOT, &[b"abc", b"hello"]);
+        let client = hf_hub::HFClient::builder()
+            .cache_dir(hub.path())
+            .build()
+            .unwrap();
+        let (owner, name) = hf_hub::split_id(TEST_SNAPSHOT.repo);
+
+        let path = client
+            .model(owner, name)
+            .download_file()
+            .filename("vocab.txt")
+            .revision(TEST_SNAPSHOT.revision)
+            .local_files_only(true)
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(path, snapshot_dir.join("vocab.txt"));
+        assert_eq!(snapshot_dir, snapshot_dir_in(hub.path(), &TEST_SNAPSHOT));
+    }
+
+    #[tokio::test]
+    async fn test_install_snapshot_adopts_pre_seeded_hub_cache() {
+        let hub = tempfile::tempdir().unwrap();
+        let stamps = tempfile::tempdir().unwrap();
+        let snapshot_dir = seed_hub_cache(hub.path(), &TEST_SNAPSHOT, &[b"abc", b"hello"]);
+
+        let dir = install_snapshot(
+            "test-model",
+            &TEST_SNAPSHOT,
+            hub.path(),
+            stamps.path(),
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(dir, snapshot_dir);
+        assert_eq!(
+            fs::read_to_string(stamps.path().join("test-model")).unwrap(),
+            snapshot_fingerprint(&dir, &TEST_SNAPSHOT).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_install_snapshot_removes_pointer_and_blob_on_checksum_mismatch() {
+        let hub = tempfile::tempdir().unwrap();
+        let stamps = tempfile::tempdir().unwrap();
+        let snapshot_dir = seed_hub_cache(hub.path(), &TEST_SNAPSHOT, &[b"abd", b"hello"]);
+        let pointer = snapshot_dir.join("model.onnx");
+        let blob = blob_path(&snapshot_dir, "model.onnx");
+
+        let error = install_snapshot(
+            "test-model",
+            &TEST_SNAPSHOT,
+            hub.path(),
+            stamps.path(),
+            false,
+        )
+        .await
+        .unwrap_err();
+
+        match error {
+            VoicshError::ChecksumMismatch {
+                file,
+                expected,
+                actual,
+            } => {
+                assert_eq!(file, pointer.display().to_string());
+                assert_eq!(expected, SHA256_ABC);
+                assert_eq!(
+                    actual,
+                    "a52d159f262b2c6ddb724a61840befc36eb30c88877a4030b65cbe86298449c9"
+                );
+            }
+            other => panic!("expected ChecksumMismatch, got {other:?}"),
+        }
+        assert_eq!(fs::symlink_metadata(&pointer).map(|_| ()).ok(), None);
+        assert_eq!(blob.exists(), false);
+        assert_eq!(stamps.path().join("test-model").exists(), false);
+    }
+
+    #[test]
+    fn test_verify_snapshot_reports_first_missing_file() {
+        let hub = tempfile::tempdir().unwrap();
+        let stamps = tempfile::tempdir().unwrap();
+        let snapshot_dir = seed_hub_cache(hub.path(), &TEST_SNAPSHOT, &[b"abc"]);
+
+        let error =
+            verify_snapshot_with_stamps("test-model", &TEST_SNAPSHOT, &snapshot_dir, stamps.path())
+                .unwrap_err();
+
+        match error {
+            VoicshError::Other(message) => assert_eq!(
+                message,
+                format!(
+                    "Model 'test-model' is incomplete: {} is missing.\n\
+                     Install it: voicsh models install test-model",
+                    snapshot_dir.join("vocab.txt").display()
+                )
+            ),
+            other => panic!("expected VoicshError::Other, got {other:?}"),
+        }
+    }
+
+    /// The stamp skips hashing while size, mtime and location are unchanged
+    /// (the trade-off that keeps model loads fast), and any change re-hashes.
+    #[test]
+    fn test_verify_snapshot_hashes_again_only_when_fingerprint_changes() {
+        let hub = tempfile::tempdir().unwrap();
+        let stamps = tempfile::tempdir().unwrap();
+        let snapshot_dir = seed_hub_cache(hub.path(), &TEST_SNAPSHOT, &[b"abc", b"hello"]);
+        let verify = || {
+            verify_snapshot_with_stamps("test-model", &TEST_SNAPSHOT, &snapshot_dir, stamps.path())
+        };
+        verify().unwrap();
+        let blob = blob_path(&snapshot_dir, "model.onnx");
+        let verified_mtime = fs::metadata(&blob).unwrap().modified().unwrap();
+
+        // Same size, same mtime: the stamp matches, so the content isn't read.
+        fs::write(&blob, b"abd").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&blob)
+            .unwrap()
+            .set_modified(verified_mtime)
+            .unwrap();
+        verify().unwrap();
+
+        // A new mtime changes the fingerprint and exposes the corruption.
+        fs::File::options()
+            .write(true)
+            .open(&blob)
+            .unwrap()
+            .set_modified(verified_mtime + std::time::Duration::from_secs(1))
+            .unwrap();
+        match verify().unwrap_err() {
+            VoicshError::ChecksumMismatch { expected, .. } => assert_eq!(expected, SHA256_ABC),
+            other => panic!("expected ChecksumMismatch, got {other:?}"),
         }
     }
 
     #[test]
-    fn test_snapshot_staging_dir_is_hidden_sibling() {
-        let model_dir = Path::new("/cache/models/parakeet-tdt-0.6b-v3");
+    fn test_verify_file_sha256_accepts_matching_plain_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        fs::write(&path, b"abc").unwrap();
+
+        verify_file_sha256(&path, SHA256_ABC).unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), b"abc");
+    }
+
+    #[test]
+    fn test_verify_file_sha256_skips_unpinned_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        fs::write(&path, b"anything").unwrap();
+
+        verify_file_sha256(&path, "").unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), b"anything");
+    }
+
+    #[test]
+    fn test_verify_file_sha256_removes_mismatching_plain_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        fs::write(&path, b"hello").unwrap();
+
+        match verify_file_sha256(&path, SHA256_ABC).unwrap_err() {
+            VoicshError::ChecksumMismatch { actual, .. } => assert_eq!(actual, SHA256_HELLO),
+            other => panic!("expected ChecksumMismatch, got {other:?}"),
+        }
+        assert_eq!(path.exists(), false);
+    }
+
+    #[test]
+    fn test_installed_models_in_lists_complete_hub_cache_snapshots() {
+        let models = tempfile::tempdir().unwrap();
+        let hub = tempfile::tempdir().unwrap();
+        fs::write(models.path().join("ggml-base.bin"), b"mock").unwrap();
+        let ultra = get_model("parakeet-ultra-0.6b-int8")
+            .and_then(ModelInfo::snapshot)
+            .unwrap();
+        let contents: Vec<&[u8]> = ultra.files.iter().map(|_| b"stub".as_slice()).collect();
+        seed_hub_cache(hub.path(), ultra, &contents);
+        // An interrupted download leaves some files out; that model isn't listed.
+        let tdt = get_model("parakeet-tdt-0.6b-v3")
+            .and_then(ModelInfo::snapshot)
+            .unwrap();
+        seed_hub_cache(hub.path(), tdt, &[b"stub"]);
+
         assert_eq!(
-            snapshot_staging_dir(model_dir),
-            Path::new("/cache/models/.parakeet-tdt-0.6b-v3.partial")
+            installed_models_in(models.path(), hub.path()),
+            ["base", "parakeet-ultra-0.6b-int8"]
         );
     }
 
     #[test]
-    fn test_installed_models_in_lists_complete_snapshot_directories() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        std::fs::write(temp_dir.path().join("ggml-base.bin"), b"mock").unwrap();
-        std::fs::create_dir(temp_dir.path().join("parakeet-tdt-0.6b-v3")).unwrap();
-        // An interrupted download leaves only the staging directory behind.
-        std::fs::create_dir(temp_dir.path().join(".nemotron-3.5-asr-0.6b.partial")).unwrap();
-        // Directories that are not catalog snapshot models are ignored.
-        std::fs::create_dir(temp_dir.path().join("my-notes")).unwrap();
+    fn test_installed_models_in_ignores_snapshot_dirs_in_models_dir() {
+        let models = tempfile::tempdir().unwrap();
+        let hub = tempfile::tempdir().unwrap();
+        fs::create_dir(models.path().join("parakeet-tdt-0.6b-v3")).unwrap();
 
         assert_eq!(
-            installed_models_in(temp_dir.path()),
-            ["base", "parakeet-tdt-0.6b-v3"]
+            installed_models_in(models.path(), hub.path()),
+            Vec::<String>::new()
         );
-    }
-
-    #[test]
-    fn test_installed_models_in_ignores_file_named_like_snapshot_model() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        std::fs::write(temp_dir.path().join("nemotron-3.5-asr-0.6b"), b"x").unwrap();
-
-        assert_eq!(installed_models_in(temp_dir.path()), Vec::<String>::new());
     }
 
     #[test]
@@ -637,26 +1091,24 @@ mod tests {
             installed, sorted,
             "list_installed_models should return sorted names"
         );
-        // Every returned name should correspond to an existing file or snapshot directory.
+        // Every returned name should correspond to an existing file or complete snapshot.
         // Note: we check the literal filename here, not model_path() which may resolve aliases.
         let dir = models_dir();
         for name in &installed {
-            let literal_path = match get_model(name).and_then(ModelInfo::snapshot) {
-                Some(_) => dir.join(name),
-                None => dir.join(format!("ggml-{}.bin", name)),
+            let present = match get_model(name).and_then(ModelInfo::snapshot) {
+                Some(snapshot) => {
+                    missing_files(&snapshot_dir_in(&hub_cache_dir(), snapshot), snapshot).is_empty()
+                }
+                None => dir.join(format!("ggml-{}.bin", name)).exists(),
             };
-            assert!(
-                literal_path.exists(),
-                "Listed model '{}' should exist on disk at {}",
-                name,
-                literal_path.display()
-            );
+            assert!(present, "Listed model '{name}' should exist on disk");
         }
     }
 
     #[test]
     fn test_list_installed_models_with_mock_directory() {
         let temp_dir = tempfile::tempdir().unwrap();
+        let hub = tempfile::tempdir().unwrap();
         let models = ["tiny.en", "base", "small.en"];
 
         for model in &models {
@@ -671,7 +1123,7 @@ mod tests {
         let subdir = temp_dir.path().join("ggml-subdir.bin");
         std::fs::create_dir(&subdir).unwrap();
 
-        let found_names = installed_models_in(temp_dir.path());
+        let found_names = installed_models_in(temp_dir.path(), hub.path());
         let mut expected = models.to_vec();
         expected.sort();
 
@@ -684,8 +1136,9 @@ mod tests {
     #[test]
     fn test_list_installed_models_with_empty_directory() {
         let temp_dir = tempfile::tempdir().unwrap();
+        let hub = tempfile::tempdir().unwrap();
 
-        let found = installed_models_in(temp_dir.path());
+        let found = installed_models_in(temp_dir.path(), hub.path());
 
         assert_eq!(found.len(), 0, "Empty directory should yield no models");
     }
@@ -693,6 +1146,7 @@ mod tests {
     #[test]
     fn test_list_installed_models_ignores_malformed_filenames() {
         let temp_dir = tempfile::tempdir().unwrap();
+        let hub = tempfile::tempdir().unwrap();
 
         let bad_names = ["ggml-model", "model.bin", "ggml-model.txt", ".bin"];
 
@@ -707,7 +1161,7 @@ mod tests {
         let valid = temp_dir.path().join("ggml-tiny.bin");
         std::fs::write(&valid, b"valid").unwrap();
 
-        let found = installed_models_in(temp_dir.path());
+        let found = installed_models_in(temp_dir.path(), hub.path());
 
         assert_eq!(
             found.len(),
@@ -1028,13 +1482,9 @@ mod tests {
     fn test_sha1_digest_matches_known_test_vector() {
         let mut hasher = Sha1::new();
         hasher.update(b"abc");
-        let calculated = hasher
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
         assert_eq!(
-            calculated, "a9993e364706816aba3e25717850c26c9cd0d89d",
+            hex(&hasher.finalize()),
+            "a9993e364706816aba3e25717850c26c9cd0d89d",
             "SHA-1(\"abc\") should match the published test vector"
         );
     }
@@ -1043,13 +1493,9 @@ mod tests {
     fn test_sha256_digest_matches_known_test_vector() {
         let mut hasher = Sha256::new();
         hasher.update(b"abc");
-        let calculated = hasher
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
         assert_eq!(
-            calculated, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            hex(&hasher.finalize()),
+            SHA256_ABC,
             "SHA-256(\"abc\") should match the published test vector"
         );
     }
@@ -1059,19 +1505,11 @@ mod tests {
         let mut incremental = Sha1::new();
         incremental.update(b"ab");
         incremental.update(b"c");
-        let incremental_result = incremental
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
+        let incremental_result = hex(&incremental.finalize());
 
         let mut single = Sha1::new();
         single.update(b"abc");
-        let single_result = single
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
+        let single_result = hex(&single.finalize());
 
         assert_eq!(
             incremental_result, single_result,
@@ -1085,33 +1523,12 @@ mod tests {
     }
 
     #[test]
-    fn test_sha256_digest_updates_incrementally_matches_single_update() {
-        let mut incremental = Sha256::new();
-        incremental.update(b"ab");
-        incremental.update(b"c");
-        let incremental_result = incremental
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
+    fn test_file_sha256_matches_known_test_vector() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("abc.txt");
+        fs::write(&path, b"abc").unwrap();
 
-        let mut single = Sha256::new();
-        single.update(b"abc");
-        let single_result = single
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
-
-        assert_eq!(
-            incremental_result, single_result,
-            "Chunked updates (matching the streaming download pattern) should \
-             produce the same digest as a single update"
-        );
-        assert_eq!(
-            incremental_result, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
-            "Incremental digest should still match the known test vector"
-        );
+        assert_eq!(file_sha256(&path).unwrap(), SHA256_ABC);
     }
 
     // ── dirs tests ────────────────────────────────────────────────────────

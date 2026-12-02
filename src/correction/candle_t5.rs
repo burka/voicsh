@@ -6,7 +6,7 @@
 use crate::correction::corrector::Corrector;
 use crate::error::{Result, VoicshError};
 use crate::models::correction_catalog::CorrectionModelInfo;
-use sha2::{Digest, Sha256};
+use crate::models::download::verify_file_sha256;
 
 use candle_core::{Device, Tensor};
 use candle_transformers::models::quantized_t5::{Config as T5Config, T5ForConditionalGeneration};
@@ -52,32 +52,6 @@ fn clean_t5_output(raw_output: &str) -> Option<String> {
     Some(text)
 }
 
-/// Verify a file's SHA-256 digest against an expected hex string.
-///
-/// Returns `Ok(())` if `expected` is empty (not yet catalogued) or matches.
-/// Returns an error — and removes the file — if the digest mismatches.
-fn verify_sha256(path: &std::path::Path, expected: &str) -> Result<()> {
-    if expected.is_empty() {
-        return Ok(());
-    }
-    let bytes = std::fs::read(path)
-        .map_err(|e| VoicshError::Other(format!("Read {} for checksum: {e}", path.display())))?;
-    let calculated = Sha256::digest(&bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>();
-    if calculated != expected {
-        if let Err(e) = std::fs::remove_file(path) {
-            eprintln!("voicsh: failed to remove corrupted download: {e}");
-        }
-        return Err(VoicshError::Other(format!(
-            "SHA-256 mismatch for {}. Expected: {expected}, got: {calculated}",
-            path.display()
-        )));
-    }
-    Ok(())
-}
-
 /// Flan-T5 corrector that runs quantized inference via candle.
 pub struct CandleT5Corrector {
     model: T5ForConditionalGeneration,
@@ -106,7 +80,7 @@ impl CandleT5Corrector {
             .map_err(|e| VoicshError::Inference {
                 message: format!("Download model {}: {e}", info.hf_filename),
             })?;
-        verify_sha256(&model_path, info.sha256_model)?;
+        verify_file_sha256(&model_path, info.sha256_model)?;
 
         let config_path = repo
             .download_file()
@@ -115,7 +89,7 @@ impl CandleT5Corrector {
             .map_err(|e| VoicshError::Inference {
                 message: format!("Download config {}: {e}", info.config_filename),
             })?;
-        verify_sha256(&config_path, info.sha256_config)?;
+        verify_file_sha256(&config_path, info.sha256_config)?;
 
         let tokenizer_path = repo
             .download_file()
@@ -124,7 +98,7 @@ impl CandleT5Corrector {
             .map_err(|e| VoicshError::Inference {
                 message: format!("Download tokenizer: {e}"),
             })?;
-        verify_sha256(&tokenizer_path, info.sha256_tokenizer)?;
+        verify_file_sha256(&tokenizer_path, info.sha256_tokenizer)?;
 
         // Load config
         let config_bytes = std::fs::read(&config_path).map_err(|e| VoicshError::Inference {
@@ -378,15 +352,8 @@ mod tests {
             }
         };
 
-        let bytes = std::fs::read(&config_path)
-            .unwrap_or_else(|e| panic!("read downloaded {}: {e}", config_path.display()));
-        let digest = Sha256::digest(&bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
-        assert_eq!(digest, info.sha256_config);
-
-        verify_sha256(&config_path, info.sha256_config)
-            .expect("verify_sha256 must accept a matching digest");
+        // A mismatch would be ChecksumMismatch naming the actual digest.
+        verify_file_sha256(&config_path, info.sha256_config)
+            .expect("the downloaded config must match its pinned SHA-256");
     }
 }
