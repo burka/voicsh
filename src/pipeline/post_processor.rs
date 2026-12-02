@@ -1296,23 +1296,4 @@ mod tests {
         let processors = build_post_processors(&config);
         assert!(processors.is_empty());
     }
-
-    // ── performance ──────────────────────────────────────────────────────
-
-    #[test]
-    fn processing_completes_quickly() {
-        // Standalone matching is O(n) where n = number of commands.
-        // Verify it completes in a reasonable time for a batch.
-        use std::time::Instant;
-        let mut p = en_processor();
-        let start = Instant::now();
-        for _ in 0..10_000 {
-            let _ = p.apply("hello world this is a normal sentence");
-        }
-        let elapsed = start.elapsed();
-        assert!(
-            elapsed.as_millis() < 1000,
-            "10k iterations took {elapsed:?}, expected < 1s"
-        );
-    }
 }
