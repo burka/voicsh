@@ -37,6 +37,10 @@ pub const DEFAULT_LANGUAGE: &str = "auto";
 /// Language value that triggers automatic language detection.
 pub const AUTO_LANGUAGE: &str = "auto";
 
+/// Default `stt.language`: follow the desktop locale. Resolved after all
+/// overrides, see `Config::resolve_system_language` in `config.rs`.
+pub const SYSTEM_LANGUAGE: &str = "system";
+
 /// Suffix for English-only model variants.
 pub const ENGLISH_ONLY_SUFFIX: &str = ".en";
 

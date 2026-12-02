@@ -33,6 +33,28 @@ impl Drop for OperationGuard {
     }
 }
 
+/// Whether `backend` is compiled into this build. Hybrid falls back to
+/// whichever of its two halves is available.
+fn correction_backend_compiled(backend: &crate::config::CorrectionBackend) -> bool {
+    use crate::config::CorrectionBackend;
+    match backend {
+        CorrectionBackend::Symspell => cfg!(feature = "symspell"),
+        CorrectionBackend::T5 => cfg!(feature = "error-correction"),
+        CorrectionBackend::Hybrid => {
+            cfg!(feature = "symspell") || cfg!(feature = "error-correction")
+        }
+    }
+}
+
+/// Error shown when switching to `model` fails because its download failed.
+#[cfg(feature = "whisper")]
+fn download_failed_message(model: &str, error: &crate::error::VoicshError) -> String {
+    format!(
+        "Download of {model} failed: {error}\n\
+         Pick the model again to retry, or run: voicsh models install {model}"
+    )
+}
+
 /// Command handler for daemon IPC commands.
 #[derive(Clone)]
 pub struct DaemonCommandHandler {
@@ -777,7 +799,7 @@ impl DaemonCommandHandler {
     #[cfg(feature = "whisper")]
     async fn handle_set_model(&self, model: String) -> Response {
         use crate::models::catalog::get_model;
-        use crate::models::download::{download_model, is_model_installed};
+        use crate::models::download::{download_model_with_callback, is_model_installed};
 
         // Validate model exists in catalog
         if get_model(&model).is_none() {
@@ -799,8 +821,9 @@ impl DaemonCommandHandler {
                 progress: "downloading".to_string(),
             });
 
-            if let Err(e) = download_model(&model, true).await {
-                let error_msg = format!("Download failed: {}", e);
+            let on_progress = self.download_progress_emitter(&model);
+            if let Err(e) = download_model_with_callback(&model, true, Some(on_progress)).await {
+                let error_msg = download_failed_message(&model, &e);
                 self.state.emit(DaemonEvent::ModelLoadFailed {
                     model: model.clone(),
                     error: error_msg.clone(),
@@ -843,7 +866,10 @@ impl DaemonCommandHandler {
                 }
             }
             Err(e) => {
-                let error_msg = format!("Failed to load model: {}", e);
+                let error_msg = format!(
+                    "Failed to load model {model}: {e}\n\
+                     Pick another model, or reinstall it: voicsh models install {model}"
+                );
                 self.state.emit(DaemonEvent::ModelLoadFailed {
                     model: model.clone(),
                     error: error_msg.clone(),
@@ -851,6 +877,33 @@ impl DaemonCommandHandler {
                 Response::Error { message: error_msg }
             }
         }
+    }
+
+    /// Progress callback for downloading `model` that emits
+    /// [`DaemonEvent::ModelDownloadProgress`] only when the whole percent
+    /// changes, so a multi-GB download yields about a hundred events instead
+    /// of one per received chunk.
+    #[cfg(feature = "whisper")]
+    fn download_progress_emitter(&self, model: &str) -> crate::models::download::ProgressCallback {
+        use std::sync::atomic::AtomicU8;
+
+        /// No percent emitted yet; real percents never exceed 100.
+        const NONE_EMITTED: u8 = u8::MAX;
+        let last_percent = AtomicU8::new(NONE_EMITTED);
+        let state = Arc::clone(&self.state);
+        let model = model.to_string();
+        Arc::new(move |progress| {
+            let percent = progress.percent();
+            if last_percent.swap(percent, Ordering::Relaxed) == percent {
+                return;
+            }
+            state.emit(DaemonEvent::ModelDownloadProgress {
+                model: model.clone(),
+                downloaded_bytes: progress.downloaded_bytes,
+                total_bytes: progress.total_bytes,
+                percent,
+            });
+        })
     }
 
     /// Handle set model command (when whisper feature is disabled).
@@ -919,7 +972,9 @@ impl DaemonCommandHandler {
         let config = self.state.config.lock().await;
         let current = config.transcription.error_correction.model.clone();
         let enabled = config.transcription.error_correction.enabled;
-        let backend = format!("{:?}", config.transcription.error_correction.backend).to_lowercase();
+        let backend = &config.transcription.error_correction.backend;
+        let supported = correction_backend_compiled(backend);
+        let backend = format!("{backend:?}").to_lowercase();
         drop(config);
 
         let models: Vec<CorrectionModelInfoResponse> =
@@ -930,6 +985,7 @@ impl DaemonCommandHandler {
             current,
             enabled,
             backend: Some(backend),
+            supported,
         }
     }
 
@@ -1488,8 +1544,8 @@ mod tests {
                 );
                 assert_eq!(
                     language,
-                    Some("auto".to_string()),
-                    "Language should be 'auto' from default config"
+                    Some("system".to_string()),
+                    "Language should be the unresolved 'system' default"
                 );
                 assert!(!daemon_version.is_empty(), "Version should not be empty");
                 assert!(!backend.is_empty(), "Backend should not be empty");
@@ -1883,8 +1939,8 @@ mod tests {
                 );
                 assert_eq!(
                     language,
-                    Some("auto".to_string()),
-                    "Language should be 'auto' from default config"
+                    Some("system".to_string()),
+                    "Language should be the unresolved 'system' default"
                 );
                 assert!(!daemon_version.is_empty(), "Version should not be empty");
                 assert!(!backend.is_empty(), "Backend should not be empty");
@@ -1942,8 +1998,8 @@ mod tests {
                 );
                 assert_eq!(
                     language,
-                    Some("auto".to_string()),
-                    "Language should be 'auto' from default config"
+                    Some("system".to_string()),
+                    "Language should be the unresolved 'system' default"
                 );
                 assert!(!daemon_version.is_empty(), "Version should not be empty");
                 assert!(!backend.is_empty(), "Backend should not be empty");
@@ -2359,7 +2415,8 @@ mod tests {
                 assert!(languages.contains(&"auto".to_string()));
                 assert!(languages.contains(&"en".to_string()));
                 assert!(languages.contains(&"de".to_string()));
-                assert_eq!(current, "auto");
+                // Config::default() unresolved: no with_env_overrides in tests
+                assert_eq!(current, crate::defaults::SYSTEM_LANGUAGE);
             }
             _ => panic!("Expected Languages response"),
         }
@@ -2627,6 +2684,82 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_correction_backend_compiled_follows_build_features() {
+        use crate::config::CorrectionBackend;
+
+        // [symspell, t5, hybrid] for each feature combination.
+        #[cfg(not(any(feature = "symspell", feature = "error-correction")))]
+        let expected = [false, false, false];
+        #[cfg(all(feature = "symspell", not(feature = "error-correction")))]
+        let expected = [true, false, true];
+        #[cfg(all(not(feature = "symspell"), feature = "error-correction"))]
+        let expected = [false, true, true];
+        #[cfg(all(feature = "symspell", feature = "error-correction"))]
+        let expected = [true, true, true];
+
+        let actual = [
+            CorrectionBackend::Symspell,
+            CorrectionBackend::T5,
+            CorrectionBackend::Hybrid,
+        ]
+        .map(|backend| correction_backend_compiled(&backend));
+
+        assert_eq!(actual, expected);
+    }
+
+    #[cfg(feature = "whisper")]
+    #[tokio::test]
+    async fn test_download_progress_emitter_emits_once_per_whole_percent() {
+        use crate::models::download::DownloadProgress;
+
+        let handler = create_test_handler();
+        let mut events = handler.subscribe();
+        let on_progress = handler.download_progress_emitter("parakeet-ultra-0.6b-int8");
+
+        for downloaded_bytes in [0, 1, 430, 431, 439, 440, 1000, 1000] {
+            on_progress(DownloadProgress {
+                downloaded_bytes,
+                total_bytes: 1000,
+            });
+        }
+
+        let mut emitted = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            emitted.push(event);
+        }
+        let expected: Vec<DaemonEvent> = [(0, 0), (430, 43), (440, 44), (1000, 100)]
+            .into_iter()
+            .map(
+                |(downloaded_bytes, percent)| DaemonEvent::ModelDownloadProgress {
+                    model: "parakeet-ultra-0.6b-int8".to_string(),
+                    downloaded_bytes,
+                    total_bytes: 1000,
+                    percent,
+                },
+            )
+            .collect();
+        assert_eq!(emitted, expected);
+    }
+
+    #[cfg(feature = "whisper")]
+    #[test]
+    fn test_download_failed_message_names_model_and_next_step() {
+        let error = crate::error::VoicshError::ModelDownload {
+            message: "connection reset".to_string(),
+        };
+
+        let message = download_failed_message("parakeet-ultra-0.6b-int8", &error);
+
+        assert_eq!(
+            message,
+            format!(
+                "Download of parakeet-ultra-0.6b-int8 failed: {error}\n\
+                 Pick the model again to retry, or run: voicsh models install parakeet-ultra-0.6b-int8"
+            )
+        );
+    }
+
     #[tokio::test]
     async fn test_handle_list_correction_models() {
         let handler = create_test_handler();
@@ -2637,11 +2770,18 @@ mod tests {
                 models,
                 current,
                 enabled,
-                ..
+                backend,
+                supported,
             } => {
                 assert_eq!(models.len(), 3, "Should have 3 correction models");
                 assert_eq!(current, "flan-t5-base", "Default should be flan-t5-base");
                 assert!(enabled, "Should be enabled by default");
+                assert_eq!(backend.as_deref(), Some("hybrid"));
+                assert_eq!(
+                    supported,
+                    cfg!(any(feature = "symspell", feature = "error-correction")),
+                    "the default hybrid backend needs symspell or error-correction"
+                );
 
                 // Verify model structure
                 let names: Vec<&str> = models.iter().map(|m| m.name.as_str()).collect();

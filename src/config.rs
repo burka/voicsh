@@ -224,6 +224,55 @@ impl std::str::FromStr for InjectionBackend {
     }
 }
 
+/// Language for `stt.language = "system"`, resolved once into a concrete
+/// language: `en` for an English-only `model`, otherwise the supported
+/// language of the desktop locale (see [`locale_language`]), otherwise
+/// [`defaults::AUTO_LANGUAGE`].
+pub fn system_language(env: impl Fn(&str) -> Option<String>, model: &str) -> String {
+    if is_english_only_model(model) {
+        defaults::ENGLISH_LANGUAGE.to_string()
+    } else {
+        locale_language(env).unwrap_or_else(|| defaults::AUTO_LANGUAGE.to_string())
+    }
+}
+
+/// Supported language of the first set locale variable among `LC_ALL`,
+/// `LC_MESSAGES` and `LANG` (POSIX precedence; `de_DE.UTF-8` → `de`), read
+/// through `env`. `None` when no locale is set or it is C/POSIX or not a
+/// supported language.
+fn locale_language(env: impl Fn(&str) -> Option<String>) -> Option<String> {
+    use crate::pipeline::post_processor::SUPPORTED_LANGUAGES;
+
+    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .into_iter()
+        .find_map(|key| env(key).filter(|value| !value.is_empty()))?;
+    let language = locale.split(['_', '.', '@']).next()?.to_lowercase();
+    SUPPORTED_LANGUAGES
+        .contains(&language.as_str())
+        .then_some(language)
+}
+
+/// Message explaining why an English-only `model` overrides a non-English
+/// system `locale` language; `None` when nothing is overridden.
+fn english_only_notice(model: &str, locale: Option<String>) -> Option<String> {
+    let locale = locale.filter(|locale| locale != defaults::ENGLISH_LANGUAGE)?;
+    is_english_only_model(model).then(|| {
+        format!(
+            "voicsh: model '{model}' is English-only, so the language is 'en' instead of the \
+             system language '{locale}'. To dictate in '{locale}', pick a multilingual model \
+             (a name without '{suffix}').",
+            suffix = defaults::ENGLISH_ONLY_SUFFIX
+        )
+    })
+}
+
+/// Whether `model` names an English-only Whisper variant (`base.en`,
+/// `base.en-q8_0`).
+fn is_english_only_model(model: &str) -> bool {
+    model.ends_with(defaults::ENGLISH_ONLY_SUFFIX)
+        || model.contains(&format!("{}-", defaults::ENGLISH_ONLY_SUFFIX))
+}
+
 impl Default for AudioConfig {
     fn default() -> Self {
         Self {
@@ -239,7 +288,7 @@ impl Default for SttConfig {
     fn default() -> Self {
         Self {
             model: defaults::DEFAULT_MODEL.to_string(),
-            language: defaults::DEFAULT_LANGUAGE.to_string(),
+            language: defaults::SYSTEM_LANGUAGE.to_string(),
             fan_out: false,
             allowed_languages: Vec::new(),
             min_confidence: 0.0,
@@ -290,35 +339,35 @@ impl Config {
         }
     }
 
-    /// Apply environment variable overrides
+    /// Apply environment variable overrides. `stt.language = "system"` stays
+    /// unresolved; see [`Config::resolve_system_language`].
     ///
     /// Supported environment variables:
     /// - VOICSH_MODEL → stt.model
     /// - VOICSH_LANGUAGE → stt.language
     /// - VOICSH_AUDIO_DEVICE → audio.device
     /// - VOICSH_BACKEND → injection.backend
-    pub fn with_env_overrides(mut self) -> Self {
-        if let Ok(model) = std::env::var("VOICSH_MODEL")
-            && !model.is_empty()
-        {
+    pub fn with_env_overrides(self) -> Self {
+        self.with_overrides_from(|key| std::env::var(key).ok())
+    }
+
+    /// [`Config::with_env_overrides`] reading variables through `env`.
+    fn with_overrides_from(mut self, env: impl Fn(&str) -> Option<String>) -> Self {
+        let set = |key: &str| env(key).filter(|value| !value.is_empty());
+
+        if let Some(model) = set("VOICSH_MODEL") {
             self.stt.model = model;
         }
 
-        if let Ok(language) = std::env::var("VOICSH_LANGUAGE")
-            && !language.is_empty()
-        {
+        if let Some(language) = set("VOICSH_LANGUAGE") {
             self.stt.language = language;
         }
 
-        if let Ok(device) = std::env::var("VOICSH_AUDIO_DEVICE")
-            && !device.is_empty()
-        {
+        if let Some(device) = set("VOICSH_AUDIO_DEVICE") {
             self.audio.device = Some(device);
         }
 
-        if let Ok(backend) = std::env::var("VOICSH_BACKEND")
-            && !backend.is_empty()
-        {
+        if let Some(backend) = set("VOICSH_BACKEND") {
             self.injection.backend = backend.parse().unwrap_or_else(|msg| {
                 eprintln!("Warning: {msg}, using Auto");
                 InjectionBackend::Auto
@@ -326,6 +375,25 @@ impl Config {
         }
 
         self
+    }
+
+    /// Replace `stt.language = "system"` with [`system_language`] from the
+    /// process locale. Call after every override (environment and command
+    /// line): an explicit language, `auto` included, is never replaced, and
+    /// the final model decides whether the language must be English.
+    pub fn resolve_system_language(&mut self) {
+        self.resolve_system_language_from(|key| std::env::var(key).ok());
+    }
+
+    /// [`Config::resolve_system_language`] reading the locale through `env`.
+    fn resolve_system_language_from(&mut self, env: impl Fn(&str) -> Option<String>) {
+        if self.stt.language != defaults::SYSTEM_LANGUAGE {
+            return;
+        }
+        if let Some(notice) = english_only_notice(&self.stt.model, locale_language(&env)) {
+            eprintln!("{notice}");
+        }
+        self.stt.language = system_language(&env, &self.stt.model);
     }
 
     /// Get the default configuration file path
@@ -541,8 +609,8 @@ impl Config {
             defaults::DEFAULT_MODEL
         ));
         out.push_str(&format!(
-            "# language = \"{}\"  # Language code (auto, en, de, es, fr, ...)\n",
-            defaults::DEFAULT_LANGUAGE
+            "# language = \"{}\"  # system (desktop locale, en for .en models), auto (detect), or a code: en, de, es, fr, ...\n",
+            defaults::SYSTEM_LANGUAGE
         ));
         out.push_str("# fan_out = false  # Run multilingual + English models in parallel\n");
         out.push_str(
@@ -852,25 +920,19 @@ fn format_toml_value(value: &toml::Value) -> String {
 mod tests {
     use super::*;
     use std::io::Write;
-    use std::sync::Mutex;
     use tempfile::NamedTempFile;
 
-    // Mutex to serialize tests that modify environment variables
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    /// Fixed environment as `(key, value)` pairs.
+    type EnvPairs<'a> = &'a [(&'a str, &'a str)];
 
-    fn set_env(key: &str, value: &str) {
-        crate::sys::set_env(key, value);
-    }
-
-    fn remove_env(key: &str) {
-        crate::sys::remove_env(key);
-    }
-
-    fn clear_voicsh_env() {
-        remove_env("VOICSH_MODEL");
-        remove_env("VOICSH_LANGUAGE");
-        remove_env("VOICSH_AUDIO_DEVICE");
-        remove_env("VOICSH_BACKEND");
+    /// Environment lookup backed by fixed `(key, value)` pairs.
+    fn env_of<'a>(pairs: EnvPairs<'a>) -> impl Fn(&str) -> Option<String> + 'a {
+        move |key| {
+            pairs
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| value.to_string())
+        }
     }
 
     #[test]
@@ -885,7 +947,7 @@ mod tests {
 
         // STT defaults
         assert_eq!(config.stt.model, "base");
-        assert_eq!(config.stt.language, "auto");
+        assert_eq!(config.stt.language, "system");
 
         // Injection defaults
         assert_eq!(config.injection.method, InjectionMethod::Direct);
@@ -971,89 +1033,290 @@ mod tests {
         assert_eq!(config.audio.sample_rate, 16000);
         assert_eq!(config.audio.vad_threshold, 0.02);
         assert_eq!(config.audio.silence_duration_ms, 1500);
-        assert_eq!(config.stt.language, "auto");
+        assert_eq!(config.stt.language, "system");
         assert_eq!(config.injection.method, InjectionMethod::Direct);
         assert_eq!(config.injection.paste_key, "auto");
     }
 
     #[test]
     fn test_env_override_model() {
-        let _lock = ENV_LOCK.lock().unwrap();
-        clear_voicsh_env();
-
-        set_env("VOICSH_MODEL", "tiny.en");
-        let config = Config::default().with_env_overrides();
+        let config = Config::default().with_overrides_from(env_of(&[("VOICSH_MODEL", "tiny.en")]));
 
         assert_eq!(config.stt.model, "tiny.en");
-        assert_eq!(config.stt.language, "auto"); // Not overridden
-
-        clear_voicsh_env();
+        // Environment overrides leave "system" for resolve_system_language
+        assert_eq!(config.stt.language, "system");
     }
 
     #[test]
     fn test_env_override_device() {
-        let _lock = ENV_LOCK.lock().unwrap();
-        clear_voicsh_env();
-
-        set_env("VOICSH_AUDIO_DEVICE", "hw:1,0");
-        let config = Config::default().with_env_overrides();
+        let config =
+            Config::default().with_overrides_from(env_of(&[("VOICSH_AUDIO_DEVICE", "hw:1,0")]));
 
         assert_eq!(config.audio.device, Some("hw:1,0".to_string()));
-
-        clear_voicsh_env();
     }
 
     #[test]
     fn test_env_override_all() {
-        let _lock = ENV_LOCK.lock().unwrap();
-        clear_voicsh_env();
-
-        set_env("VOICSH_MODEL", "medium.en");
-        set_env("VOICSH_LANGUAGE", "fr");
-        set_env("VOICSH_AUDIO_DEVICE", "pulse");
-
-        let config = Config::default().with_env_overrides();
+        let config = Config::default().with_overrides_from(env_of(&[
+            ("VOICSH_MODEL", "medium.en"),
+            ("VOICSH_LANGUAGE", "fr"),
+            ("VOICSH_AUDIO_DEVICE", "pulse"),
+            ("LANG", "de_DE.UTF-8"),
+        ]));
 
         assert_eq!(config.stt.model, "medium.en");
         assert_eq!(config.stt.language, "fr");
         assert_eq!(config.audio.device, Some("pulse".to_string()));
-
-        clear_voicsh_env();
     }
 
     #[test]
     fn test_env_override_empty_string_ignored() {
-        let _lock = ENV_LOCK.lock().unwrap();
-        clear_voicsh_env();
-
-        set_env("VOICSH_MODEL", "");
-        let config = Config::default().with_env_overrides();
+        let config = Config::default().with_overrides_from(env_of(&[("VOICSH_MODEL", "")]));
 
         // Empty string should not override default
         assert_eq!(config.stt.model, "base");
-
-        clear_voicsh_env();
     }
 
     #[test]
     fn test_env_override_backend() {
-        let _lock = ENV_LOCK.lock().unwrap();
-        clear_voicsh_env();
+        let cases = [
+            ("portal", InjectionBackend::Portal),
+            ("WTYPE", InjectionBackend::Wtype),
+            // Unknown backend falls back to Auto with warning
+            ("nonexistent", InjectionBackend::Auto),
+        ];
+        for (value, expected) in cases {
+            let config =
+                Config::default().with_overrides_from(env_of(&[("VOICSH_BACKEND", value)]));
+            assert_eq!(config.injection.backend, expected, "VOICSH_BACKEND={value}");
+        }
+    }
 
-        set_env("VOICSH_BACKEND", "portal");
-        let config = Config::default().with_env_overrides();
-        assert_eq!(config.injection.backend, InjectionBackend::Portal);
+    /// One row of the language precedence table: config file, environment
+    /// (VOICSH_* and locale), command line, and the resolved result.
+    struct PrecedenceCase {
+        name: &'static str,
+        config_language: &'static str,
+        env: EnvPairs<'static>,
+        cli_model: Option<&'static str>,
+        cli_language: Option<&'static str>,
+        expected_model: &'static str,
+        expected_language: &'static str,
+    }
 
-        set_env("VOICSH_BACKEND", "WTYPE");
-        let config = Config::default().with_env_overrides();
-        assert_eq!(config.injection.backend, InjectionBackend::Wtype);
+    #[test]
+    fn test_language_precedence_cli_over_env_over_config_over_locale() {
+        const DE: (&str, &str) = ("LANG", "de_DE.UTF-8");
+        let cases = [
+            PrecedenceCase {
+                name: "default system follows the locale",
+                config_language: "system",
+                env: &[DE],
+                cli_model: None,
+                cli_language: None,
+                expected_model: "base",
+                expected_language: "de",
+            },
+            PrecedenceCase {
+                name: "CLI language beats the locale",
+                config_language: "system",
+                env: &[DE],
+                cli_model: None,
+                cli_language: Some("fr"),
+                expected_model: "base",
+                expected_language: "fr",
+            },
+            PrecedenceCase {
+                name: "CLI auto stays acoustic detection",
+                config_language: "system",
+                env: &[DE],
+                cli_model: None,
+                cli_language: Some("auto"),
+                expected_model: "base",
+                expected_language: "auto",
+            },
+            PrecedenceCase {
+                name: "CLI system resolves from the locale",
+                config_language: "en",
+                env: &[DE],
+                cli_model: None,
+                cli_language: Some("system"),
+                expected_model: "base",
+                expected_language: "de",
+            },
+            PrecedenceCase {
+                name: "config auto is never mapped to the locale",
+                config_language: "auto",
+                env: &[DE],
+                cli_model: None,
+                cli_language: None,
+                expected_model: "base",
+                expected_language: "auto",
+            },
+            PrecedenceCase {
+                name: "explicit config language beats the locale",
+                config_language: "en",
+                env: &[DE],
+                cli_model: None,
+                cli_language: None,
+                expected_model: "base",
+                expected_language: "en",
+            },
+            PrecedenceCase {
+                name: "CLI English-only model resolves system to en",
+                config_language: "system",
+                env: &[DE],
+                cli_model: Some("base.en"),
+                cli_language: None,
+                expected_model: "base.en",
+                expected_language: "en",
+            },
+            PrecedenceCase {
+                name: "explicit CLI language is kept with an English-only model",
+                config_language: "system",
+                env: &[DE],
+                cli_model: Some("base.en"),
+                cli_language: Some("de"),
+                expected_model: "base.en",
+                expected_language: "de",
+            },
+            PrecedenceCase {
+                name: "env English-only model resolves system to en",
+                config_language: "system",
+                env: &[("VOICSH_MODEL", "small.en"), ("LANG", "fr_FR")],
+                cli_model: None,
+                cli_language: None,
+                expected_model: "small.en",
+                expected_language: "en",
+            },
+            PrecedenceCase {
+                name: "CLI multilingual model undoes an English-only env model",
+                config_language: "system",
+                env: &[("VOICSH_MODEL", "small.en"), DE],
+                cli_model: Some("small"),
+                cli_language: None,
+                expected_model: "small",
+                expected_language: "de",
+            },
+            PrecedenceCase {
+                name: "env language beats the locale",
+                config_language: "system",
+                env: &[("VOICSH_LANGUAGE", "es"), DE],
+                cli_model: None,
+                cli_language: None,
+                expected_model: "base",
+                expected_language: "es",
+            },
+            PrecedenceCase {
+                name: "CLI language beats the env language",
+                config_language: "system",
+                env: &[("VOICSH_LANGUAGE", "es"), DE],
+                cli_model: None,
+                cli_language: Some("fr"),
+                expected_model: "base",
+                expected_language: "fr",
+            },
+            PrecedenceCase {
+                name: "C locale falls back to auto",
+                config_language: "system",
+                env: &[("LANG", "C.UTF-8")],
+                cli_model: None,
+                cli_language: None,
+                expected_model: "base",
+                expected_language: "auto",
+            },
+            PrecedenceCase {
+                name: "unsupported locale falls back to auto",
+                config_language: "system",
+                env: &[("LANG", "sv_SE.UTF-8")],
+                cli_model: None,
+                cli_language: None,
+                expected_model: "base",
+                expected_language: "auto",
+            },
+        ];
+        for case in cases {
+            let mut config = Config::default();
+            config.stt.language = case.config_language.to_string();
+            // Production order: environment, then command line, then resolution
+            let mut config = config.with_overrides_from(env_of(case.env));
+            if let Some(model) = case.cli_model {
+                config.stt.model = model.to_string();
+            }
+            if let Some(language) = case.cli_language {
+                config.stt.language = language.to_string();
+            }
+            config.resolve_system_language_from(env_of(case.env));
 
-        // Unknown backend falls back to Auto with warning
-        set_env("VOICSH_BACKEND", "nonexistent");
-        let config = Config::default().with_env_overrides();
-        assert_eq!(config.injection.backend, InjectionBackend::Auto);
+            assert_eq!(
+                (config.stt.model.as_str(), config.stt.language.as_str()),
+                (case.expected_model, case.expected_language),
+                "{}",
+                case.name
+            );
+        }
+    }
 
-        clear_voicsh_env();
+    #[test]
+    fn test_english_only_notice() {
+        let expected = "voicsh: model 'base.en' is English-only, so the language is 'en' \
+                        instead of the system language 'de'. To dictate in 'de', pick a \
+                        multilingual model (a name without '.en').";
+        assert_eq!(
+            english_only_notice("base.en", Some("de".to_string())).as_deref(),
+            Some(expected)
+        );
+        // Nothing is overridden: English locale, no supported locale, multilingual model
+        assert_eq!(english_only_notice("base.en", Some("en".to_string())), None);
+        assert_eq!(english_only_notice("base.en", None), None);
+        assert_eq!(english_only_notice("base", Some("de".to_string())), None);
+    }
+
+    #[test]
+    fn test_system_language_from_locale_env() {
+        // (environment, model, expected language)
+        let cases: &[(EnvPairs, &str, &str)] = &[
+            (&[("LANG", "de_DE.UTF-8")], "base", "de"),
+            (&[("LANG", "en_US.UTF-8")], "base", "en"),
+            (&[("LANG", "fr_FR")], "base", "fr"),
+            (&[("LANG", "de_DE@euro")], "base", "de"),
+            (&[("LANG", "pt_BR.utf8")], "base", "pt"),
+            (&[("LANG", "DE_de.UTF-8")], "base", "de"),
+            (&[("LANG", "de")], "base", "de"),
+            // LC_ALL beats LC_MESSAGES beats LANG
+            (
+                &[
+                    ("LC_ALL", "es_ES.UTF-8"),
+                    ("LC_MESSAGES", "fr_FR"),
+                    ("LANG", "de_DE"),
+                ],
+                "base",
+                "es",
+            ),
+            (&[("LC_MESSAGES", "fr_FR"), ("LANG", "de_DE")], "base", "fr"),
+            // Empty values are treated as unset
+            (&[("LC_ALL", ""), ("LANG", "it_IT.UTF-8")], "base", "it"),
+            // No locale, C/POSIX locales and unsupported languages fall back to auto
+            (&[], "base", "auto"),
+            (&[("LANG", "C")], "base", "auto"),
+            (&[("LANG", "C.UTF-8")], "base", "auto"),
+            (&[("LANG", "POSIX")], "base", "auto"),
+            (&[("LANG", "sv_SE.UTF-8")], "base", "auto"),
+            // English-only models always resolve to en
+            (&[("LANG", "de_DE.UTF-8")], "base.en", "en"),
+            (&[("LANG", "en_US.UTF-8")], "small.en", "en"),
+            (&[("LANG", "de_DE.UTF-8")], "base.en-q8_0", "en"),
+            (&[], "tiny.en", "en"),
+            // Non-Whisper multilingual models follow the locale too
+            (&[("LANG", "de_DE.UTF-8")], "parakeet-tdt-0.6b-v3", "de"),
+        ];
+        for (pairs, model, expected) in cases {
+            assert_eq!(
+                system_language(env_of(pairs), model),
+                *expected,
+                "env={pairs:?} model={model}"
+            );
+        }
     }
 
     #[test]
@@ -1544,7 +1807,7 @@ mod tests {
 
         let reloaded = Config::load(&path).unwrap();
         assert_eq!(reloaded.stt.model, "small.en");
-        assert_eq!(reloaded.stt.language, "auto"); // default
+        assert_eq!(reloaded.stt.language, "system"); // default
     }
 
     #[test]
@@ -1825,8 +2088,8 @@ mod tests {
             output
         );
         assert!(
-            output.contains("auto"),
-            "stt section should contain language 'auto': {}",
+            output.contains("language = \"system\""),
+            "stt section should contain language 'system': {}",
             output
         );
     }

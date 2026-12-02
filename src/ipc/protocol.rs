@@ -205,6 +205,10 @@ pub enum Response {
         current: String,
         enabled: bool,
         backend: Option<String>,
+        /// Whether the configured correction backend is compiled into this
+        /// daemon. Clients hide correction controls when false.
+        #[serde(default)]
+        supported: bool,
     },
 }
 
@@ -272,6 +276,13 @@ pub enum DaemonEvent {
     ConfigChanged { key: String, value: String },
     /// Model loading started or progressing
     ModelLoading { model: String, progress: String },
+    /// Model download progress, emitted whenever the whole percentage changes
+    ModelDownloadProgress {
+        model: String,
+        downloaded_bytes: u64,
+        total_bytes: u64,
+        percent: u8,
+    },
     /// Model loaded successfully
     ModelLoaded { model: String },
     /// Model loading failed
@@ -937,6 +948,12 @@ mod tests {
             DaemonEvent::Log {
                 message: "test".to_string(),
             },
+            DaemonEvent::ModelDownloadProgress {
+                model: "base".to_string(),
+                downloaded_bytes: 0,
+                total_bytes: 0,
+                percent: 0,
+            },
             DaemonEvent::DaemonInfo {
                 binary_path: "/usr/bin/voicsh".to_string(),
                 version: "0.1.0+abc1234".to_string(),
@@ -1155,6 +1172,23 @@ mod tests {
     }
 
     #[test]
+    fn test_daemon_event_model_download_progress_json_roundtrip() {
+        let event = DaemonEvent::ModelDownloadProgress {
+            model: "parakeet-ultra-0.6b-int8".to_string(),
+            downloaded_bytes: 384_000_000,
+            total_bytes: 893_000_000,
+            percent: 43,
+        };
+        let json = event.to_json().expect("should serialize");
+        let deserialized = DaemonEvent::from_json(&json).expect("should deserialize");
+        assert_eq!(event, deserialized);
+        assert_eq!(
+            json,
+            r#"{"type":"model_download_progress","model":"parakeet-ultra-0.6b-int8","downloaded_bytes":384000000,"total_bytes":893000000,"percent":43}"#
+        );
+    }
+
+    #[test]
     fn test_daemon_event_model_loaded_json_roundtrip() {
         let event = DaemonEvent::ModelLoaded {
             model: "large".to_string(),
@@ -1284,12 +1318,30 @@ mod tests {
             current: "flan-t5-small".to_string(),
             enabled: false,
             backend: Some("symspell".to_string()),
+            supported: true,
         };
         let json = resp.to_json().expect("should serialize");
         let deserialized = Response::from_json(&json).expect("should deserialize");
         assert_eq!(resp, deserialized);
         assert!(json.contains(r#""type":"correction_models""#));
         assert!(json.contains(r#""current":"flan-t5-small""#));
+        assert!(json.contains(r#""supported":true"#));
+    }
+
+    #[test]
+    fn test_response_correction_models_without_supported_field_defaults_to_false() {
+        let json = r#"{"type":"correction_models","models":[],"current":"flan-t5-base","enabled":true,"backend":null}"#;
+        let deserialized = Response::from_json(json).expect("should deserialize");
+        assert_eq!(
+            deserialized,
+            Response::CorrectionModels {
+                models: vec![],
+                current: "flan-t5-base".to_string(),
+                enabled: true,
+                backend: None,
+                supported: false,
+            }
+        );
     }
 
     #[test]

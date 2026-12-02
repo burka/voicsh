@@ -557,8 +557,8 @@ mod tests {
         let state = create_state();
         let language = state.language().await;
         assert_eq!(
-            language, "auto",
-            "Default config should have 'auto' language"
+            language, "system",
+            "Default config should follow the system language"
         );
     }
 
