@@ -128,23 +128,31 @@ pub struct VadResult {
 }
 
 /// Voice Activity Detector state machine.
-pub struct Vad<C: Clock = SystemClock> {
+///
+/// All durations are stream time: they are derived from the number of samples
+/// processed and the sample rate passed to [`Vad::process_with_info`], never
+/// from the wall clock. The same audio therefore yields the same events whether
+/// it is fed faster than real time (files, pipes) or at real time (live mic).
+pub struct Vad {
     config: VadConfig,
     state: VadState,
-    silence_start: Option<Instant>,
-    speech_start: Option<Instant>,
-    clock: C,
+    /// Stream position (samples processed so far).
+    position: u64,
+    /// Stream position where the current run of silence began.
+    silence_start: Option<u64>,
+    /// Stream position where the current speech segment began.
+    speech_start: Option<u64>,
 }
 
-impl<C: Clock> Vad<C> {
-    /// Creates a new VAD instance with the given configuration and clock.
-    pub fn with_clock(config: VadConfig, clock: C) -> Self {
+impl Vad {
+    /// Creates a new VAD instance with the given configuration.
+    pub fn new(config: VadConfig) -> Self {
         Self {
             config,
             state: VadState::Idle,
+            position: 0,
             silence_start: None,
             speech_start: None,
-            clock,
         }
     }
 
@@ -152,7 +160,7 @@ impl<C: Clock> Vad<C> {
     ///
     /// # Arguments
     /// * `samples` - Audio samples as 16-bit PCM
-    /// * `sample_rate` - Sample rate in Hz (used for timing calculations)
+    /// * `sample_rate` - Sample rate in Hz (converts sample counts to durations)
     pub fn process(&mut self, samples: &[i16], sample_rate: u32) -> VadEvent {
         self.process_with_info(samples, sample_rate).event
     }
@@ -161,78 +169,54 @@ impl<C: Clock> Vad<C> {
     ///
     /// # Arguments
     /// * `samples` - Audio samples as 16-bit PCM
-    /// * `sample_rate` - Sample rate in Hz (used for timing calculations)
-    pub fn process_with_info(&mut self, samples: &[i16], _sample_rate: u32) -> VadResult {
+    /// * `sample_rate` - Sample rate in Hz (converts sample counts to durations)
+    pub fn process_with_info(&mut self, samples: &[i16], sample_rate: u32) -> VadResult {
         let rms = calculate_rms(samples);
         let is_speech = rms > self.config.speech_threshold;
-        let now = self.clock.now();
+        let frame_start = self.position;
+        self.position += samples.len() as u64;
+        let ms = |from: u64, to: u64| samples_to_ms(to - from, sample_rate);
 
         let (event, silence_ms) = match self.state {
-            VadState::Idle => {
+            VadState::Idle | VadState::Stopped => {
                 if is_speech {
                     self.state = VadState::Speaking;
-                    self.speech_start = Some(now);
+                    self.speech_start = Some(frame_start);
                     self.silence_start = None;
                     (VadEvent::SpeechStart, 0)
                 } else {
-                    (VadEvent::Silence, 0)
-                }
-            }
-            VadState::Speaking => {
-                if is_speech {
-                    self.silence_start = None;
-                    (VadEvent::Speech, 0)
-                } else {
-                    self.state = VadState::MaybeSilence;
-                    self.silence_start = Some(now);
-                    (VadEvent::Silence, 0)
-                }
-            }
-            VadState::MaybeSilence => {
-                if is_speech {
-                    self.state = VadState::Speaking;
-                    self.silence_start = None;
-                    (VadEvent::Speech, 0)
-                } else {
-                    let silence_elapsed = self
-                        .silence_start
-                        .map(|start| now.duration_since(start).as_millis() as u32)
-                        .unwrap_or(0);
-
-                    if silence_elapsed >= self.config.silence_duration_ms {
-                        // Discard speech that was too short to be intentional (noise gate).
-                        // Speaking duration = time from speech_start to silence_start.
-                        let speaking_ms = match (self.speech_start, self.silence_start) {
-                            (Some(speech_start), Some(silence_start)) => {
-                                silence_start.duration_since(speech_start).as_millis() as u32
-                            }
-                            _ => 0,
-                        };
-                        self.silence_start = None;
-                        self.speech_start = None;
-                        if speaking_ms < self.config.min_speech_ms {
-                            self.state = VadState::Idle;
-                            (VadEvent::Silence, 0)
-                        } else {
-                            self.state = VadState::Stopped;
-                            (VadEvent::SpeechEnd, silence_elapsed)
-                        }
-                    } else {
-                        (VadEvent::Silence, silence_elapsed)
-                    }
-                }
-            }
-            VadState::Stopped => {
-                if is_speech {
-                    // New speech after previous utterance ended - restart
-                    self.state = VadState::Speaking;
-                    self.speech_start = Some(now);
-                    self.silence_start = None;
-                    (VadEvent::SpeechStart, 0)
-                } else {
-                    // Remain idle, ready for next utterance
+                    // Stopped: remain idle, ready for the next utterance.
                     self.state = VadState::Idle;
                     (VadEvent::Silence, 0)
+                }
+            }
+            VadState::Speaking | VadState::MaybeSilence if is_speech => {
+                self.state = VadState::Speaking;
+                self.silence_start = None;
+                (VadEvent::Speech, 0)
+            }
+            VadState::Speaking | VadState::MaybeSilence => {
+                self.state = VadState::MaybeSilence;
+                let silence_start = *self.silence_start.get_or_insert(frame_start);
+                let silence_elapsed = ms(silence_start, self.position);
+
+                if silence_elapsed >= self.config.silence_duration_ms {
+                    // Discard speech that was too short to be intentional (noise gate).
+                    let speaking_ms = self
+                        .speech_start
+                        .map(|speech_start| ms(speech_start, silence_start))
+                        .unwrap_or(0);
+                    self.silence_start = None;
+                    self.speech_start = None;
+                    if speaking_ms < self.config.min_speech_ms {
+                        self.state = VadState::Idle;
+                        (VadEvent::Silence, 0)
+                    } else {
+                        self.state = VadState::Stopped;
+                        (VadEvent::SpeechEnd, silence_elapsed)
+                    }
+                } else {
+                    (VadEvent::Silence, silence_elapsed)
                 }
             }
         };
@@ -264,11 +248,11 @@ impl<C: Clock> Vad<C> {
     }
 }
 
-impl Vad<SystemClock> {
-    /// Creates a new VAD instance with the given configuration using the system clock.
-    pub fn new(config: VadConfig) -> Self {
-        Self::with_clock(config, SystemClock)
-    }
+/// Converts a sample count to whole milliseconds of stream time.
+///
+/// Saturates at `u32::MAX` ms (~49 days). `sample_rate` must be non-zero.
+pub fn samples_to_ms(samples: u64, sample_rate: u32) -> u32 {
+    u32::try_from(samples * 1000 / u64::from(sample_rate)).unwrap_or(u32::MAX)
 }
 
 /// Calculates the Root Mean Square (RMS) of audio samples.
@@ -437,27 +421,26 @@ mod tests {
             silence_duration_ms: 100, // Short duration for testing
             min_speech_ms: 50,
         };
-        let clock = MockClock::new();
-        let mut vad = Vad::with_clock(config, clock.clone());
+        let mut vad = Vad::new(config);
 
         let speech = make_speech(1000, 3000);
         let silence = make_silence(1000);
 
-        // Start speaking and advance clock to exceed min_speech_ms
+        // 1000 samples at 16 kHz = 62.5 ms of stream time per frame.
+        // One speech frame (62 ms) exceeds min_speech_ms (50 ms).
         vad.process(&speech, 16000);
         assert_eq!(vad.state(), VadState::Speaking);
-        clock.advance(Duration::from_millis(100)); // 100ms speech > 50ms min
 
-        // Process silence
-        vad.process(&silence, 16000);
+        // First silent frame: 62 ms of silence < 100 ms
+        let result = vad.process_with_info(&silence, 16000);
+        assert_eq!(result.event, VadEvent::Silence);
+        assert_eq!(result.silence_ms, 62);
         assert_eq!(vad.state(), VadState::MaybeSilence);
 
-        // Advance time to exceed silence threshold
-        clock.advance(Duration::from_millis(150));
-
-        // Process more silence - should trigger SpeechEnd
-        let event = vad.process(&silence, 16000);
-        assert_eq!(event, VadEvent::SpeechEnd);
+        // Second silent frame: 125 ms of silence >= 100 ms -> SpeechEnd
+        let result = vad.process_with_info(&silence, 16000);
+        assert_eq!(result.event, VadEvent::SpeechEnd);
+        assert_eq!(result.silence_ms, 125);
         assert_eq!(vad.state(), VadState::Stopped);
     }
 
@@ -488,17 +471,14 @@ mod tests {
             silence_duration_ms: 100,
             min_speech_ms: 50,
         };
-        let clock = MockClock::new();
-        let mut vad = Vad::with_clock(config, clock.clone());
+        let mut vad = Vad::new(config);
 
         let speech = make_speech(1000, 3000);
         let silence = make_silence(1000);
 
-        // Get to Stopped state (advance clock during speech to satisfy min_speech_ms)
+        // Get to Stopped state (62 ms speech, then 125 ms silence)
         vad.process(&speech, 16000);
-        clock.advance(Duration::from_millis(100)); // 100ms speech > 50ms min
         vad.process(&silence, 16000);
-        clock.advance(Duration::from_millis(150));
         vad.process(&silence, 16000);
         assert_eq!(vad.state(), VadState::Stopped);
 
@@ -515,18 +495,15 @@ mod tests {
             silence_duration_ms: 100,
             min_speech_ms: 50,
         };
-        let clock = MockClock::new();
-        let mut vad = Vad::with_clock(config, clock.clone());
+        let mut vad = Vad::new(config);
 
         let speech = make_speech(1000, 3000);
         let silence = make_silence(1000);
 
-        // First utterance: speak → stop (advance clock during speech to satisfy min_speech_ms)
+        // First utterance: speak → stop (62 ms speech, then 125 ms silence)
         vad.process(&speech, 16000);
         assert_eq!(vad.state(), VadState::Speaking);
-        clock.advance(Duration::from_millis(100)); // 100ms speech > 50ms min
         vad.process(&silence, 16000);
-        clock.advance(Duration::from_millis(150));
         let event = vad.process(&silence, 16000);
         assert_eq!(event, VadEvent::SpeechEnd);
         assert_eq!(vad.state(), VadState::Stopped);
@@ -549,8 +526,7 @@ mod tests {
             silence_duration_ms: 100,
             min_speech_ms: 50,
         };
-        let clock = MockClock::new();
-        let mut vad = Vad::with_clock(config, clock.clone());
+        let mut vad = Vad::new(config);
 
         let speech = make_speech(1000, 3000);
         let silence = make_silence(1000);
@@ -561,16 +537,12 @@ mod tests {
             let event = vad.process(&speech, 16000);
             assert_eq!(event, VadEvent::SpeechStart, "Utterance {} should start", i);
 
-            // Advance clock during speech to satisfy min_speech_ms (50ms)
-            clock.advance(Duration::from_millis(100));
-
-            // Continue speech
+            // Continue speech (125 ms total > min_speech_ms)
             let event = vad.process(&speech, 16000);
             assert_eq!(event, VadEvent::Speech, "Utterance {} should continue", i);
 
             // Silence
             vad.process(&silence, 16000);
-            clock.advance(Duration::from_millis(150));
             let event = vad.process(&silence, 16000);
             assert_eq!(event, VadEvent::SpeechEnd, "Utterance {} should end", i);
 
@@ -587,24 +559,20 @@ mod tests {
             silence_duration_ms: 100,
             min_speech_ms: 200, // Require 200ms of speech
         };
-        let clock = MockClock::new();
-        let mut vad = Vad::with_clock(config, clock.clone());
+        let mut vad = Vad::new(config);
 
         let speech = make_speech(1000, 3000);
         let silence = make_silence(1000);
 
-        // Speak for only 50ms (below 200ms min)
+        // Speak for only 62 ms (below 200 ms min)
         vad.process(&speech, 16000);
         assert_eq!(vad.state(), VadState::Speaking);
-        clock.advance(Duration::from_millis(50)); // Only 50ms of speech
 
         // Silence starts
         vad.process(&silence, 16000);
         assert_eq!(vad.state(), VadState::MaybeSilence);
 
-        // Advance past silence_duration_ms
-        clock.advance(Duration::from_millis(150));
-
+        // 125 ms of silence passes silence_duration_ms.
         // Should be discarded as too-short speech → returns to Idle, not Stopped
         let event = vad.process(&silence, 16000);
         assert_eq!(
@@ -617,6 +585,72 @@ mod tests {
             VadState::Idle,
             "After discarding short speech, VAD should return to Idle"
         );
+    }
+
+    #[test]
+    fn test_vad_durations_follow_sample_rate() {
+        // The same 1000-sample frames last 125 ms at 8 kHz, so one silent frame
+        // already satisfies silence_duration_ms = 100 and ends speech.
+        let config = VadConfig {
+            speech_threshold: 0.02,
+            silence_duration_ms: 100,
+            min_speech_ms: 100,
+        };
+        let mut vad = Vad::new(config);
+
+        assert_eq!(
+            vad.process(&make_speech(1000, 3000), 8000),
+            VadEvent::SpeechStart
+        );
+        let result = vad.process_with_info(&make_silence(1000), 8000);
+        assert_eq!(result.event, VadEvent::SpeechEnd);
+        assert_eq!(result.silence_ms, 125);
+        assert_eq!(vad.state(), VadState::Stopped);
+    }
+
+    #[test]
+    fn test_vad_frame_size_does_not_change_stream_durations() {
+        // 300 ms of speech then 300 ms of silence, delivered as 10 ms frames
+        // (live mic callback size) or as one 300 ms block per phase: speech
+        // ends on the silent sample that reaches silence_duration_ms either way.
+        let config = VadConfig {
+            speech_threshold: 0.02,
+            silence_duration_ms: 300,
+            min_speech_ms: 300,
+        };
+        let mut small = Vad::new(config);
+        let mut events = Vec::new();
+        for _ in 0..30 {
+            events.push(small.process(&make_speech(160, 3000), 16000));
+        }
+        for _ in 0..30 {
+            events.push(small.process(&make_silence(160), 16000));
+        }
+        assert_eq!(events.first(), Some(&VadEvent::SpeechStart));
+        assert_eq!(events.last(), Some(&VadEvent::SpeechEnd));
+        assert_eq!(
+            events.iter().filter(|e| **e == VadEvent::SpeechEnd).count(),
+            1
+        );
+
+        let mut block = Vad::new(config);
+        assert_eq!(
+            block.process(&make_speech(4800, 3000), 16000),
+            VadEvent::SpeechStart
+        );
+        let result = block.process_with_info(&make_silence(4800), 16000);
+        assert_eq!(result.event, VadEvent::SpeechEnd);
+        assert_eq!(result.silence_ms, 300);
+    }
+
+    #[test]
+    fn test_samples_to_ms() {
+        assert_eq!(samples_to_ms(16000, 16000), 1000);
+        assert_eq!(samples_to_ms(1600, 16000), 100);
+        assert_eq!(samples_to_ms(1000, 16000), 62);
+        assert_eq!(samples_to_ms(48000, 48000), 1000);
+        assert_eq!(samples_to_ms(0, 16000), 0);
+        assert_eq!(samples_to_ms(u64::MAX / 1000, 1), u32::MAX);
     }
 
     #[test]
