@@ -13,7 +13,10 @@ use std::fs::File;
 use std::io::BufReader;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use sysinfo::{Pid, System};
+use sysinfo::{
+    CpuRefreshKind, MemoryRefreshKind, Pid, ProcessRefreshKind, ProcessesToUpdate, RefreshKind,
+    System,
+};
 
 use crate::audio::wav::WavAudioSource;
 use crate::defaults;
@@ -135,9 +138,13 @@ pub struct SystemInfo {
     pub available_backends: Vec<BackendInfo>,
 }
 
-/// Load system information; without it neither detection nor benchmarking can proceed.
+/// Load CPU and memory information only (never the process table, which costs
+/// hundreds of milliseconds); without it neither detection nor benchmarking can proceed.
 fn load_system() -> System {
-    System::new_all().unwrap_or_else(|e| {
+    let refresh = RefreshKind::nothing()
+        .with_cpu(CpuRefreshKind::everything())
+        .with_memory(MemoryRefreshKind::everything());
+    System::new_with_specifics(refresh).unwrap_or_else(|e| {
         eprintln!(
             "Failed to initialize system information: {e}. Run on a supported platform with /proc access."
         );
@@ -147,8 +154,7 @@ fn load_system() -> System {
 
 impl SystemInfo {
     pub fn detect() -> Self {
-        let mut system = load_system();
-        system.refresh_all();
+        let system = load_system();
 
         // CPU information
         let cpu_model = system
@@ -321,6 +327,16 @@ pub struct BenchmarkReport {
     pub results: Vec<BenchmarkResult>,
 }
 
+/// Refresh the global CPU usage and this process's CPU and memory, nothing else.
+fn refresh_own_usage(system: &mut System, pid: Pid) {
+    system.refresh_cpu_specifics(CpuRefreshKind::nothing().with_usage());
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing().with_cpu().with_memory(),
+    );
+}
+
 pub struct ResourceMonitor {
     system: Arc<Mutex<System>>,
     pid: Pid,
@@ -330,13 +346,13 @@ pub struct ResourceMonitor {
 impl ResourceMonitor {
     pub fn new() -> Self {
         let mut system = load_system();
-        system.refresh_all();
         // Safe: This is a benchmark tool; if we can't get PID, we can't benchmark
         let pid = sysinfo::get_current_pid().unwrap_or_else(|e| {
             eprintln!("Failed to get current process ID: {}", e);
             std::process::exit(1);
         });
         let num_cpus = system.cpus().len();
+        refresh_own_usage(&mut system, pid);
 
         Self {
             system: Arc::new(Mutex::new(system)),
@@ -349,7 +365,7 @@ impl ResourceMonitor {
         // Safe: Mutex poisoning only happens if thread panics while holding lock
         // which doesn't happen in normal operation
         if let Ok(mut system) = self.system.lock() {
-            system.refresh_all();
+            refresh_own_usage(&mut system, self.pid);
         }
 
         let system = self.system.lock().unwrap_or_else(|e| e.into_inner());
@@ -702,22 +718,21 @@ mod tests {
         // Get stats to verify the monitor is functional
         let (cpu_total, cpu_per_core, memory) = monitor.get_current_stats();
 
-        // Verify stats are non-negative
+        // A running test process always has resident memory; per-core is total / cores
+        assert!(memory > 0.0, "own RSS must be reported, got {memory}");
         assert!(cpu_total >= 0.0);
-        assert!(cpu_per_core >= 0.0);
-        assert!(memory >= 0.0);
+        let cores = SystemInfo::detect().cpu_threads as f32;
+        assert!((cpu_per_core - cpu_total / cores).abs() < 1e-3);
     }
 
     #[test]
     fn test_resource_monitor_default() {
-        // `new()` is covered by test_resource_monitor_new; every monitor costs
-        // full process-table scans, so this test builds only the default one.
         let monitor = ResourceMonitor::default();
 
         let (cpu, _, mem) = monitor.get_current_stats();
 
         assert!(cpu >= 0.0);
-        assert!(mem >= 0.0);
+        assert!(mem > 0.0, "own RSS must be reported, got {mem}");
     }
 
     #[test]
