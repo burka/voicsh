@@ -8,6 +8,8 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # Portable ggml: -march=native artifacts restored from rust-cache on a different runner CPU die with SIGILL.
+  GGML_NATIVE: "OFF"
 
 # Test policy: see DEVELOPMENT.md, "Feature policy".
 jobs:
@@ -27,6 +29,8 @@ jobs:
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ggml-portable
 
       - name: Format check
         run: cargo fmt -- --check
@@ -134,6 +138,8 @@ jobs:
           toolchain: "1.95"
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ggml-portable
 
       - name: Build with MSRV
         run: cargo build
