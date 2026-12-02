@@ -319,38 +319,28 @@ fn avg_duration(durations: &[Duration]) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::thread;
 
     #[test]
     fn test_transcription_timing_calculations() {
         let capture = Instant::now();
-        thread::sleep(Duration::from_millis(10));
-        let vad_start = Instant::now();
-        thread::sleep(Duration::from_millis(5));
-        let chunk_created = Instant::now();
-        thread::sleep(Duration::from_millis(20));
-        let transcription_done = Instant::now();
-        thread::sleep(Duration::from_millis(5));
-        let output_done = Instant::now();
-
         let timing = TranscriptionTiming {
             capture_start: capture,
-            vad_start,
-            chunk_created,
-            transcription_done,
-            output_done,
+            vad_start: capture + Duration::from_millis(10),
+            chunk_created: capture + Duration::from_millis(15),
+            transcription_done: capture + Duration::from_millis(45),
+            output_done: capture + Duration::from_millis(50),
             audio_duration: Duration::from_millis(15),
         };
 
-        assert!(timing.total_latency().as_millis() >= 40);
-        assert!(timing.vad_latency().as_millis() >= 10);
-        assert!(timing.chunking_latency().as_millis() >= 5);
-        assert!(timing.transcription_latency().as_millis() >= 20);
-        assert!(timing.output_latency().as_millis() >= 5);
-        // perceived_wait = total - audio_duration; total >= 40ms, audio = 15ms
-        assert!(timing.perceived_wait().as_millis() >= 25);
-        // realtime_factor = transcription / audio; transcription >= 20ms, audio = 15ms
-        assert!(timing.realtime_factor() >= 1.0);
+        assert_eq!(timing.total_latency(), Duration::from_millis(50));
+        assert_eq!(timing.vad_latency(), Duration::from_millis(10));
+        assert_eq!(timing.chunking_latency(), Duration::from_millis(5));
+        assert_eq!(timing.transcription_latency(), Duration::from_millis(30));
+        assert_eq!(timing.output_latency(), Duration::from_millis(5));
+        // perceived_wait = total - audio_duration
+        assert_eq!(timing.perceived_wait(), Duration::from_millis(35));
+        // realtime_factor = transcription / audio
+        assert_eq!(timing.realtime_factor(), 2.0);
     }
 
     #[test]

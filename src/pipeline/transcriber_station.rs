@@ -1,5 +1,6 @@
 //! Transcriber station that converts audio chunks to text via Whisper.
 
+use crate::audio::vad::{Clock, SystemClock};
 use crate::config::FILTER_PUNCTUATION;
 use crate::ipc::protocol::DaemonEvent;
 use crate::output::{clear_line, render_event};
@@ -9,7 +10,6 @@ use crate::pipeline::types::{AudioChunk, TranscribedText};
 use crate::stt::transcriber::Transcriber;
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::Instant;
 
 /// At or above this confidence, suspect words pass through as real speech.
 /// Below this threshold, suspect words are dropped; the display tier (silent
@@ -80,6 +80,7 @@ fn clean_transcription(text: &str) -> String {
 /// Station that transcribes audio chunks using a Whisper transcriber.
 pub struct TranscriberStation {
     transcriber: Arc<dyn Transcriber>,
+    clock: Arc<dyn Clock>,
     verbose: bool,
     warned_backpressure: bool,
     hallucination_filters: HashSet<String>,
@@ -94,6 +95,7 @@ impl TranscriberStation {
     pub fn new(transcriber: Arc<dyn Transcriber>) -> Self {
         Self {
             transcriber,
+            clock: Arc::new(SystemClock),
             verbose: false,
             warned_backpressure: false,
             hallucination_filters: HashSet::new(),
@@ -102,6 +104,12 @@ impl TranscriberStation {
             min_confidence: Arc::new(std::sync::RwLock::new(0.0)),
             event_tx: None,
         }
+    }
+
+    /// Sets the clock that times transcription for backpressure detection.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Configure whether to enable diagnostic output to stderr.
@@ -170,7 +178,7 @@ impl Station for TranscriberStation {
             eprintln!("  [transcribing {}ms...]", chunk.duration_ms);
         }
 
-        let start = Instant::now();
+        let start = self.clock.now();
         let chunk_duration_ms = chunk.duration_ms;
 
         // Attempt transcription
@@ -181,7 +189,7 @@ impl Station for TranscriberStation {
 
         // Backpressure detection: warn once if transcription is slower than real-time
         if !self.warned_backpressure {
-            let elapsed_ms = start.elapsed().as_millis() as u32;
+            let elapsed_ms = self.clock.now().duration_since(start).as_millis() as u32;
             if elapsed_ms > chunk_duration_ms {
                 self.warned_backpressure = true;
                 clear_line();
@@ -372,9 +380,10 @@ impl Station for TranscriberStation {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stt::transcriber::MockTranscriber;
+    use crate::audio::vad::MockClock;
+    use crate::stt::transcriber::{MockTranscriber, TranscriptionResult};
     use std::collections::HashSet;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     // Helper to create Arc<RwLock<Vec<String>>>
     fn arc_langs(langs: Vec<&str>) -> Arc<std::sync::RwLock<Vec<String>>> {
@@ -610,21 +619,52 @@ mod tests {
 
     // ── Backpressure detection tests ─────────────────────────────────────
 
+    /// Transcriber whose every call takes `duration` of virtual time on `clock`.
+    struct TimedTranscriber {
+        clock: Arc<MockClock>,
+        duration: Duration,
+        inner: MockTranscriber,
+    }
+
+    impl Transcriber for TimedTranscriber {
+        fn transcribe(&self, audio: &[i16]) -> crate::error::Result<TranscriptionResult> {
+            self.clock.advance(self.duration);
+            self.inner.transcribe(audio)
+        }
+
+        fn model_name(&self) -> &str {
+            self.inner.model_name()
+        }
+
+        fn is_ready(&self) -> bool {
+            self.inner.is_ready()
+        }
+    }
+
+    /// A station whose transcriber answers "Hello" after `duration` of virtual time.
+    fn station_transcribing_in(duration: Duration) -> TranscriberStation {
+        let clock = Arc::new(MockClock::new());
+        let transcriber = Arc::new(TimedTranscriber {
+            clock: clock.clone(),
+            duration,
+            inner: MockTranscriber::new("mock").with_response("Hello"),
+        });
+        TranscriberStation::new(transcriber).with_clock(clock)
+    }
+
+    /// A 5 ms chunk of audio above the energy floor.
+    fn five_ms_chunk(sequence: u64) -> AudioChunk {
+        AudioChunk::new(vec![100i16; 100], 5, sequence)
+    }
+
     #[test]
     fn test_backpressure_detected_for_slow_transcription() {
         // Transcription takes 20ms but chunk is only 5ms of audio → backpressure.
-        let transcriber = Arc::new(
-            MockTranscriber::new("mock")
-                .with_response("Hello")
-                .with_delay(std::time::Duration::from_millis(20)),
-        );
-        let mut station = TranscriberStation::new(transcriber);
+        let mut station = station_transcribing_in(Duration::from_millis(20));
 
-        let chunk = AudioChunk::new(vec![100i16; 100], 5, 1);
-        let result = station.process(chunk);
+        let output = station.process(five_ms_chunk(1)).unwrap().unwrap();
 
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap().unwrap().text, "Hello");
+        assert_eq!(output.text, "Hello");
         assert!(
             station.warned_backpressure,
             "Should detect backpressure when transcription exceeds chunk duration"
@@ -632,40 +672,41 @@ mod tests {
     }
 
     #[test]
-    fn test_no_backpressure_for_fast_transcription() {
-        // Chunk represents 100s of audio, instant mock → no backpressure.
-        let transcriber = Arc::new(MockTranscriber::new("mock").with_response("Hello"));
-        let mut station = TranscriberStation::new(transcriber);
+    fn test_no_backpressure_when_transcription_keeps_up_with_real_time() {
+        // Exactly as long as the audio it transcribes is still real time.
+        let mut station = station_transcribing_in(Duration::from_millis(5));
 
-        let chunk = AudioChunk::new(vec![100i16; 100], 100_000, 1);
-        let result = station.process(chunk);
+        let output = station.process(five_ms_chunk(1)).unwrap().unwrap();
 
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap().unwrap().text, "Hello");
+        assert_eq!(output.text, "Hello");
         assert!(
             !station.warned_backpressure,
-            "Should not warn when transcription is faster than real-time"
+            "Should not warn when transcription keeps up with real time"
         );
     }
 
     #[test]
+    fn test_backpressure_detected_one_ms_past_real_time() {
+        let mut station = station_transcribing_in(Duration::from_millis(6));
+
+        let output = station.process(five_ms_chunk(1)).unwrap().unwrap();
+
+        assert_eq!(output.text, "Hello");
+        assert!(station.warned_backpressure);
+    }
+
+    #[test]
     fn test_backpressure_warning_fires_only_once() {
-        let transcriber = Arc::new(
-            MockTranscriber::new("mock")
-                .with_response("Hello")
-                .with_delay(std::time::Duration::from_millis(20)),
-        );
-        let mut station = TranscriberStation::new(transcriber);
+        let mut station = station_transcribing_in(Duration::from_millis(20));
 
         // First slow chunk triggers warning
-        let chunk1 = AudioChunk::new(vec![100i16; 100], 5, 1);
-        let _ = station.process(chunk1);
+        let first = station.process(five_ms_chunk(1)).unwrap().unwrap();
+        assert_eq!(first.text, "Hello");
         assert!(station.warned_backpressure);
 
         // Second slow chunk: warned_backpressure stays true, no second warning
-        let chunk2 = AudioChunk::new(vec![100i16; 100], 5, 2);
-        let result = station.process(chunk2);
-        assert!(result.is_ok());
+        let second = station.process(five_ms_chunk(2)).unwrap().unwrap();
+        assert_eq!(second.text, "Hello");
         assert!(station.warned_backpressure);
     }
 

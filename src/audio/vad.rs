@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 pub trait Clock: Send + Sync {
     /// Returns the current instant.
     fn now(&self) -> Instant;
+
+    /// Blocks the calling thread for `duration`.
+    fn sleep(&self, duration: Duration);
 }
 
 /// Real system clock using `std::time::Instant::now()`.
@@ -21,12 +24,20 @@ impl Clock for SystemClock {
     fn now(&self) -> Instant {
         Instant::now()
     }
+
+    fn sleep(&self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
 }
 
 /// Blanket impl enabling `Arc<dyn Clock>` as a Clock.
 impl<C: Clock + ?Sized> Clock for Arc<C> {
     fn now(&self) -> Instant {
         (**self).now()
+    }
+
+    fn sleep(&self, duration: Duration) {
+        (**self).sleep(duration);
     }
 }
 
@@ -62,6 +73,11 @@ impl Default for MockClock {
 impl Clock for MockClock {
     fn now(&self) -> Instant {
         *self.current.lock().unwrap()
+    }
+
+    /// Returns at once, advancing virtual time as if `duration` had passed.
+    fn sleep(&self, duration: Duration) {
+        self.advance(duration);
     }
 }
 
@@ -292,6 +308,28 @@ mod tests {
 
     fn make_speech(count: usize, amplitude: i16) -> Vec<i16> {
         vec![amplitude; count]
+    }
+
+    #[test]
+    fn mock_clock_sleep_advances_virtual_time_by_the_requested_duration() {
+        let clock = MockClock::new();
+        let start = clock.now();
+
+        clock.sleep(Duration::from_millis(16));
+        clock.sleep(Duration::from_millis(16));
+
+        assert_eq!(clock.now() - start, Duration::from_millis(32));
+    }
+
+    #[test]
+    fn shared_clock_sleeps_on_the_clock_it_wraps() {
+        let clock = Arc::new(MockClock::new());
+        let start = clock.now();
+        let shared: Arc<dyn Clock> = clock.clone();
+
+        shared.sleep(Duration::from_millis(16));
+
+        assert_eq!(clock.now() - start, Duration::from_millis(16));
     }
 
     #[test]
