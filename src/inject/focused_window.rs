@@ -327,7 +327,7 @@ fn detect_info_via_voicsh_extension() -> Option<FocusedWindowInfo> {
         "org.gnome.Shell.Extensions.voicsh.GetFocusedWindow",
     ]);
 
-    if let Some(fresh_addr) = fresh_gnome_dbus_address() {
+    if let Some(fresh_addr) = session_bus_address() {
         cmd.env("DBUS_SESSION_BUS_ADDRESS", &fresh_addr);
     }
 
@@ -404,7 +404,7 @@ fn detect_info_via_gnome_introspect_full() -> Option<FocusedWindowInfo> {
         "org.gnome.Shell.Introspect.GetWindows",
     ]);
 
-    if let Some(fresh_addr) = fresh_gnome_dbus_address() {
+    if let Some(fresh_addr) = session_bus_address() {
         cmd.env("DBUS_SESSION_BUS_ADDRESS", &fresh_addr);
     }
 
@@ -650,7 +650,7 @@ fn detect_via_gnome_dbus() -> Option<String> {
 
     // If running inside a long-lived tmux/screen session, our DBUS_SESSION_BUS_ADDRESS
     // may be stale (from a previous GNOME login). Refresh it from the running gnome-shell.
-    if let Some(fresh_addr) = fresh_gnome_dbus_address() {
+    if let Some(fresh_addr) = session_bus_address() {
         cmd.env("DBUS_SESSION_BUS_ADDRESS", &fresh_addr);
     }
 
@@ -695,16 +695,70 @@ fn is_gnome_desktop() -> bool {
     fresh_gnome_dbus_address().is_some()
 }
 
-/// Read the current DBUS_SESSION_BUS_ADDRESS from the running gnome-shell process.
+/// Session bus address to use, from the real environment, filesystem and processes.
 ///
-/// This handles the case where the caller's environment has a stale D-Bus address
-/// (common in long-lived tmux/byobu/screen sessions that survive GNOME re-logins).
+/// See [`resolve_session_bus_address`] for the policy.
+pub(crate) fn session_bus_address() -> Option<String> {
+    resolve_session_bus_address(
+        std::env::var("DBUS_SESSION_BUS_ADDRESS").ok().as_deref(),
+        |path| path.exists(),
+        fresh_gnome_dbus_address,
+    )
+}
+
+/// Decide which `DBUS_SESSION_BUS_ADDRESS` to use.
+///
+/// An explicit address (e.g. from `dbus-run-session` around a nested shell) is
+/// kept as long as it looks reachable: a `unix:path=` socket that exists, or an
+/// address whose reachability cannot be checked (`unix:abstract=`, `tcp:`).
+/// Only when the address is unset, malformed or its socket is gone (stale
+/// address in a long-lived tmux/byobu/screen session) does `lookup` supply a
+/// replacement. If the lookup finds nothing, the current value is kept.
+fn resolve_session_bus_address(
+    current: Option<&str>,
+    socket_exists: impl Fn(&std::path::Path) -> bool,
+    lookup: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    let current = current.filter(|addr| !addr.is_empty());
+    if let Some(addr) = current
+        && is_bus_address_reachable(addr, &socket_exists)
+    {
+        return Some(addr.to_string());
+    }
+    lookup().or_else(|| current.map(str::to_string))
+}
+
+/// True if any `;`-separated transport in the address is usable or unverifiable.
+fn is_bus_address_reachable(
+    address: &str,
+    socket_exists: &impl Fn(&std::path::Path) -> bool,
+) -> bool {
+    address.split(';').any(|transport| {
+        if let Some(rest) = transport.strip_prefix("unix:") {
+            let value_of = |key: &str| {
+                rest.split(',')
+                    .find_map(|pair| pair.strip_prefix(key))
+                    .filter(|value| !value.is_empty())
+            };
+            if let Some(path) = value_of("path=") {
+                return socket_exists(std::path::Path::new(path));
+            }
+            return value_of("abstract=").is_some();
+        }
+        transport.starts_with("tcp:")
+    })
+}
+
+/// Read DBUS_SESSION_BUS_ADDRESS from the newest gnome-shell of the current user.
+///
+/// Fallback for [`resolve_session_bus_address`]; restricted to our own uid so
+/// other users' shells are never picked.
 pub(crate) fn fresh_gnome_dbus_address() -> Option<String> {
     use std::fs;
 
-    // Find gnome-shell PID
+    let uid = crate::sys::current_uid();
     let output = Command::new("pgrep")
-        .args(["-n", "gnome-shell"])
+        .args(["-n", "-u", &uid.to_string(), "gnome-shell"])
         .output()
         .ok()?;
 
@@ -802,6 +856,103 @@ pub fn paste_key_to_wtype_args(paste_key: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // --- resolve_session_bus_address ---
+
+    const EXPLICIT: &str = "unix:path=/tmp/nested/bus,guid=abc";
+    const FOUND: &str = "unix:path=/run/user/1000/bus";
+
+    fn resolve(current: Option<&str>, socket_alive: bool, lookup: Option<&str>) -> Option<String> {
+        resolve_session_bus_address(current, |_| socket_alive, || lookup.map(str::to_string))
+    }
+
+    #[test]
+    fn test_resolve_bus_address_table() {
+        let abstract_addr = "unix:abstract=/tmp/dbus-x";
+        let tcp_addr = "tcp:host=h,port=1";
+        // (name, current, socket alive, lookup result, expected)
+        let cases = [
+            (
+                "explicit alive kept",
+                Some(EXPLICIT),
+                true,
+                Some(FOUND),
+                Some(EXPLICIT),
+            ),
+            (
+                "explicit dead falls back",
+                Some(EXPLICIT),
+                false,
+                Some(FOUND),
+                Some(FOUND),
+            ),
+            (
+                "explicit dead, no lookup keeps current",
+                Some(EXPLICIT),
+                false,
+                None,
+                Some(EXPLICIT),
+            ),
+            ("unset falls back", None, true, Some(FOUND), Some(FOUND)),
+            ("unset, no lookup stays unset", None, true, None, None),
+            ("empty falls back", Some(""), true, Some(FOUND), Some(FOUND)),
+            (
+                "abstract kept",
+                Some(abstract_addr),
+                false,
+                Some(FOUND),
+                Some(abstract_addr),
+            ),
+            (
+                "tcp kept",
+                Some(tcp_addr),
+                false,
+                Some(FOUND),
+                Some(tcp_addr),
+            ),
+            (
+                "malformed falls back",
+                Some("garbage"),
+                true,
+                Some(FOUND),
+                Some(FOUND),
+            ),
+            (
+                "unix without path falls back",
+                Some("unix:path="),
+                true,
+                Some(FOUND),
+                Some(FOUND),
+            ),
+        ];
+        for (name, current, alive, lookup, expected) in cases {
+            assert_eq!(
+                resolve(current, alive, lookup).as_deref(),
+                expected,
+                "case: {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_resolve_bus_address_checks_parsed_socket_path() {
+        let resolved = resolve_session_bus_address(
+            Some(EXPLICIT),
+            |path| path == std::path::Path::new("/tmp/nested/bus"),
+            || Some(FOUND.to_string()),
+        );
+        assert_eq!(resolved.as_deref(), Some(EXPLICIT));
+    }
+
+    #[test]
+    fn test_resolve_bus_address_skips_lookup_when_explicit_alive() {
+        let resolved = resolve_session_bus_address(
+            Some(EXPLICIT),
+            |_| true,
+            || panic!("lookup must not run for a reachable explicit address"),
+        );
+        assert_eq!(resolved.as_deref(), Some(EXPLICIT));
+    }
 
     // --- classify_app_id ---
 

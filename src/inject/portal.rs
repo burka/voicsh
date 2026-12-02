@@ -166,6 +166,10 @@ async fn send_text(sender: &dyn KeySender, text: &str) -> Result<()> {
 ///
 /// Stored at `~/.cache/voicsh/portal_restore_token`. When a valid token is
 /// present, the portal skips the permission dialog on subsequent sessions.
+///
+/// The portal rotates the token, so it is rewritten after every successful
+/// start. Tests and nested sessions must set `XDG_CACHE_HOME` (honoured by
+/// `dirs::cache_dir`) to avoid overwriting the real token.
 fn restore_token_path() -> PathBuf {
     dirs::cache_dir()
         .unwrap_or_else(|| PathBuf::from(".cache"))
@@ -303,7 +307,7 @@ macro_rules! portal_with_reconnect {
         ));
 
         // Refresh D-Bus address from running gnome-shell
-        if let Some(fresh_addr) = crate::inject::focused_window::fresh_gnome_dbus_address() {
+        if let Some(fresh_addr) = crate::inject::focused_window::session_bus_address() {
             crate::sys::set_env("DBUS_SESSION_BUS_ADDRESS", &fresh_addr);
         }
 
@@ -359,7 +363,7 @@ impl PortalSession {
     /// Returns `Err` if the portal is unavailable or the user denies access.
     pub async fn try_new() -> Result<Self> {
         // Fix stale D-Bus in long-lived tmux/byobu/screen sessions
-        if let Some(fresh_addr) = crate::inject::focused_window::fresh_gnome_dbus_address() {
+        if let Some(fresh_addr) = crate::inject::focused_window::session_bus_address() {
             crate::sys::set_env("DBUS_SESSION_BUS_ADDRESS", &fresh_addr);
         }
         Self::with_connector(Box::new(AshpdConnector)).await
