@@ -13,35 +13,62 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
 
-static SWAYMSG_BROKEN: AtomicBool = AtomicBool::new(false);
-static HYPRCTL_BROKEN: AtomicBool = AtomicBool::new(false);
-static GNOME_DBUS_BROKEN: AtomicBool = AtomicBool::new(false);
-static GNOME_INTROSPECT_BROKEN: AtomicBool = AtomicBool::new(false);
-static VOICSH_EXTENSION_BROKEN: AtomicBool = AtomicBool::new(false);
-static PASTE_LOGGED: AtomicBool = AtomicBool::new(false);
-static FALLBACK_LOGGED: AtomicBool = AtomicBool::new(false);
+/// Mutable detection state: circuit-breaker flags, log-once flags, toolkit cache.
+///
+/// Production uses the single [`STATE`] instance; tests construct their own so
+/// they never share mutable state.
+#[derive(Default)]
+struct DetectionState {
+    swaymsg_broken: AtomicBool,
+    hyprctl_broken: AtomicBool,
+    gnome_dbus_broken: AtomicBool,
+    gnome_introspect_broken: AtomicBool,
+    voicsh_extension_broken: AtomicBool,
+    paste_logged: AtomicBool,
+    fallback_logged: AtomicBool,
+    /// PID → Toolkit: a process's toolkit never changes during its lifetime.
+    toolkit_cache: Mutex<HashMap<u32, Toolkit>>,
+}
+
+impl DetectionState {
+    /// Clear broken and log-once flags; the toolkit cache is kept.
+    fn reset_flags(&self) {
+        for flag in [
+            &self.swaymsg_broken,
+            &self.hyprctl_broken,
+            &self.gnome_dbus_broken,
+            &self.gnome_introspect_broken,
+            &self.voicsh_extension_broken,
+            &self.paste_logged,
+            &self.fallback_logged,
+        ] {
+            flag.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// Clear flags and the toolkit cache.
+    fn reset_all(&self) {
+        self.reset_flags();
+        if let Ok(mut cache) = self.toolkit_cache.lock() {
+            cache.clear();
+        }
+    }
+}
+
+static STATE: LazyLock<DetectionState> = LazyLock::new(DetectionState::default);
 
 /// Reset broken-backend flags so all backends are retried on the next detection.
 ///
 /// Does not clear the toolkit cache — call this when you want backends retried
 /// but still want previously detected toolkits to remain cached.
 pub fn reset_broken_flags() {
-    SWAYMSG_BROKEN.store(false, Ordering::Relaxed);
-    HYPRCTL_BROKEN.store(false, Ordering::Relaxed);
-    GNOME_DBUS_BROKEN.store(false, Ordering::Relaxed);
-    GNOME_INTROSPECT_BROKEN.store(false, Ordering::Relaxed);
-    VOICSH_EXTENSION_BROKEN.store(false, Ordering::Relaxed);
-    PASTE_LOGGED.store(false, Ordering::Relaxed);
-    FALLBACK_LOGGED.store(false, Ordering::Relaxed);
+    STATE.reset_flags();
 }
 
 /// Reset detection cache. Call when session environment may have changed
 /// (e.g. compositor restart in daemon mode).
 pub fn reset_detection_cache() {
-    reset_broken_flags();
-    if let Ok(mut cache) = TOOLKIT_CACHE.lock() {
-        cache.clear();
-    }
+    STATE.reset_all();
 }
 
 /// Toolkit used by the focused application.
@@ -78,10 +105,6 @@ pub struct FocusedWindowInfo {
     pub detection_method: &'static str,
 }
 
-/// Cache PID → Toolkit: a process's toolkit never changes during its lifetime.
-static TOOLKIT_CACHE: LazyLock<Mutex<HashMap<u32, Toolkit>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
 /// Detect full information about the currently focused window.
 ///
 /// Tries each compositor backend in order:
@@ -89,28 +112,28 @@ static TOOLKIT_CACHE: LazyLock<Mutex<HashMap<u32, Toolkit>>> =
 /// Extracts app_id, PID, and toolkit.
 pub fn detect_focused_window_info() -> FocusedWindowInfo {
     // Try swaymsg (Sway / i3-compatible)
-    if !SWAYMSG_BROKEN.load(Ordering::Relaxed)
+    if !STATE.swaymsg_broken.load(Ordering::Relaxed)
         && let Some(info) = detect_info_via_swaymsg()
     {
         return info;
     }
 
     // Try hyprctl (Hyprland)
-    if !HYPRCTL_BROKEN.load(Ordering::Relaxed)
+    if !STATE.hyprctl_broken.load(Ordering::Relaxed)
         && let Some(info) = detect_info_via_hyprctl()
     {
         return info;
     }
 
     // Try voicsh GNOME extension D-Bus (works on GNOME 45+ where Introspect is restricted)
-    if !VOICSH_EXTENSION_BROKEN.load(Ordering::Relaxed)
+    if !STATE.voicsh_extension_broken.load(Ordering::Relaxed)
         && let Some(info) = detect_info_via_voicsh_extension()
     {
         return info;
     }
 
     // Try GNOME Shell Introspect (GNOME 41+)
-    if !GNOME_INTROSPECT_BROKEN.load(Ordering::Relaxed)
+    if !STATE.gnome_introspect_broken.load(Ordering::Relaxed)
         && let Some(info) = detect_info_via_gnome_introspect_full()
     {
         return info;
@@ -118,7 +141,7 @@ pub fn detect_focused_window_info() -> FocusedWindowInfo {
 
     // Try GNOME Shell D-Bus via Shell.Eval (disabled on GNOME 45+).
     // Tried last among GNOME backends: gnome-introspect provides PID, this does not.
-    if !GNOME_DBUS_BROKEN.load(Ordering::Relaxed)
+    if !STATE.gnome_dbus_broken.load(Ordering::Relaxed)
         && let Some(app_id) = detect_via_gnome_dbus()
     {
         return build_window_info(app_id, None, "gnome-dbus");
@@ -146,7 +169,7 @@ pub fn detect_focused_window_info() -> FocusedWindowInfo {
 
 /// Detect toolkit from `/proc/<pid>/maps` by matching loaded shared library names.
 pub fn detect_toolkit(pid: u32) -> Toolkit {
-    if let Ok(cache) = TOOLKIT_CACHE.lock()
+    if let Ok(cache) = STATE.toolkit_cache.lock()
         && let Some(&cached) = cache.get(&pid)
     {
         return cached;
@@ -154,7 +177,7 @@ pub fn detect_toolkit(pid: u32) -> Toolkit {
 
     let toolkit = detect_toolkit_from_proc(pid);
 
-    if let Ok(mut cache) = TOOLKIT_CACHE.lock() {
+    if let Ok(mut cache) = STATE.toolkit_cache.lock() {
         cache.insert(pid, toolkit);
     }
 
@@ -249,7 +272,7 @@ fn build_window_info(
 fn detect_info_via_swaymsg() -> Option<FocusedWindowInfo> {
     let mut cmd = Command::new("swaymsg");
     cmd.args(["-t", "get_tree", "-r"]);
-    let output = run_and_mark_broken(&mut cmd, &SWAYMSG_BROKEN)?;
+    let output = run_and_mark_broken(&mut cmd, &STATE.swaymsg_broken)?;
 
     let json_str = String::from_utf8_lossy(&output.stdout);
     let tree: serde_json::Value = serde_json::from_str(&json_str).ok()?;
@@ -291,7 +314,7 @@ fn find_focused_node_with_pid(node: &serde_json::Value) -> Option<(String, Optio
 fn detect_info_via_hyprctl() -> Option<FocusedWindowInfo> {
     let mut cmd = Command::new("hyprctl");
     cmd.args(["activewindow", "-j"]);
-    let output = run_and_mark_broken(&mut cmd, &HYPRCTL_BROKEN)?;
+    let output = run_and_mark_broken(&mut cmd, &STATE.hyprctl_broken)?;
 
     let json_str = String::from_utf8_lossy(&output.stdout);
     let (app_id, pid) = extract_class_and_pid_hyprctl(&json_str)?;
@@ -327,11 +350,11 @@ fn detect_info_via_voicsh_extension() -> Option<FocusedWindowInfo> {
         "org.gnome.Shell.Extensions.voicsh.GetFocusedWindow",
     ]);
 
-    if let Some(fresh_addr) = fresh_gnome_dbus_address() {
+    if let Some(fresh_addr) = session_bus_address() {
         cmd.env("DBUS_SESSION_BUS_ADDRESS", &fresh_addr);
     }
 
-    let output = run_and_mark_broken(&mut cmd, &VOICSH_EXTENSION_BROKEN)?;
+    let output = run_and_mark_broken(&mut cmd, &STATE.voicsh_extension_broken)?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     parse_voicsh_extension_response(&stdout)
 }
@@ -404,11 +427,11 @@ fn detect_info_via_gnome_introspect_full() -> Option<FocusedWindowInfo> {
         "org.gnome.Shell.Introspect.GetWindows",
     ]);
 
-    if let Some(fresh_addr) = fresh_gnome_dbus_address() {
+    if let Some(fresh_addr) = session_bus_address() {
         cmd.env("DBUS_SESSION_BUS_ADDRESS", &fresh_addr);
     }
 
-    let output = run_and_mark_broken(&mut cmd, &GNOME_INTROSPECT_BROKEN)?;
+    let output = run_and_mark_broken(&mut cmd, &STATE.gnome_introspect_broken)?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let (app_id, pid) = extract_focused_app_and_pid_from_introspect(&stdout)?;
     Some(build_window_info(app_id, pid, "gnome-introspect"))
@@ -564,14 +587,14 @@ pub fn resolve_paste_key(configured: &str, verbosity: u8) -> &str {
                 "  [paste] {} app_id=\"{}\" → {:?} → {}",
                 method, id, kind, key
             ),
-            None if !PASTE_LOGGED.swap(true, Ordering::Relaxed) => eprintln!(
+            None if !STATE.paste_logged.swap(true, Ordering::Relaxed) => eprintln!(
                 "  [paste] {} → {:?} → {}\n  \
                  Hint: Set paste_key in config if wrong: paste_key = \"ctrl+shift+v\"",
                 method, kind, key
             ),
             None => {}
         }
-    } else if verbosity >= 1 && !PASTE_LOGGED.swap(true, Ordering::Relaxed) {
+    } else if verbosity >= 1 && !STATE.paste_logged.swap(true, Ordering::Relaxed) {
         match &app_id {
             Some(id) => eprintln!("  [paste] {} → {}", id, key),
             None => eprintln!("  [paste] {} → {}", method, key),
@@ -595,7 +618,7 @@ fn detect_window_kind_verbose(verbose: bool) -> (WindowKind, Option<String>, &'s
 
     if verbose
         && info.detection_method.starts_with("gnome-fallback")
-        && !FALLBACK_LOGGED.swap(true, Ordering::Relaxed)
+        && !STATE.fallback_logged.swap(true, Ordering::Relaxed)
     {
         eprintln!("  [paste] GNOME detected, defaulting to ctrl+shift+v");
     }
@@ -650,7 +673,7 @@ fn detect_via_gnome_dbus() -> Option<String> {
 
     // If running inside a long-lived tmux/screen session, our DBUS_SESSION_BUS_ADDRESS
     // may be stale (from a previous GNOME login). Refresh it from the running gnome-shell.
-    if let Some(fresh_addr) = fresh_gnome_dbus_address() {
+    if let Some(fresh_addr) = session_bus_address() {
         cmd.env("DBUS_SESSION_BUS_ADDRESS", &fresh_addr);
     }
 
@@ -658,7 +681,7 @@ fn detect_via_gnome_dbus() -> Option<String> {
         Ok(output) => output,
         Err(e) => {
             if is_permanent_error(&e) {
-                GNOME_DBUS_BROKEN.store(true, Ordering::Relaxed);
+                STATE.gnome_dbus_broken.store(true, Ordering::Relaxed);
             }
             return None;
         }
@@ -666,7 +689,7 @@ fn detect_via_gnome_dbus() -> Option<String> {
 
     if !output.status.success() {
         // D-Bus method not available — permanent on this compositor version
-        GNOME_DBUS_BROKEN.store(true, Ordering::Relaxed);
+        STATE.gnome_dbus_broken.store(true, Ordering::Relaxed);
         return None;
     }
 
@@ -676,7 +699,7 @@ fn detect_via_gnome_dbus() -> Option<String> {
 
     if parsed.is_none() {
         // Shell.Eval is disabled (GNOME 45+) — permanent
-        GNOME_DBUS_BROKEN.store(true, Ordering::Relaxed);
+        STATE.gnome_dbus_broken.store(true, Ordering::Relaxed);
     }
 
     parsed
@@ -695,16 +718,70 @@ fn is_gnome_desktop() -> bool {
     fresh_gnome_dbus_address().is_some()
 }
 
-/// Read the current DBUS_SESSION_BUS_ADDRESS from the running gnome-shell process.
+/// Session bus address to use, from the real environment, filesystem and processes.
 ///
-/// This handles the case where the caller's environment has a stale D-Bus address
-/// (common in long-lived tmux/byobu/screen sessions that survive GNOME re-logins).
+/// See [`resolve_session_bus_address`] for the policy.
+pub(crate) fn session_bus_address() -> Option<String> {
+    resolve_session_bus_address(
+        std::env::var("DBUS_SESSION_BUS_ADDRESS").ok().as_deref(),
+        |path| path.exists(),
+        fresh_gnome_dbus_address,
+    )
+}
+
+/// Decide which `DBUS_SESSION_BUS_ADDRESS` to use.
+///
+/// An explicit address (e.g. from `dbus-run-session` around a nested shell) is
+/// kept as long as it looks reachable: a `unix:path=` socket that exists, or an
+/// address whose reachability cannot be checked (`unix:abstract=`, `tcp:`).
+/// Only when the address is unset, malformed or its socket is gone (stale
+/// address in a long-lived tmux/byobu/screen session) does `lookup` supply a
+/// replacement. If the lookup finds nothing, the current value is kept.
+fn resolve_session_bus_address(
+    current: Option<&str>,
+    socket_exists: impl Fn(&std::path::Path) -> bool,
+    lookup: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    let current = current.filter(|addr| !addr.is_empty());
+    if let Some(addr) = current
+        && is_bus_address_reachable(addr, &socket_exists)
+    {
+        return Some(addr.to_string());
+    }
+    lookup().or_else(|| current.map(str::to_string))
+}
+
+/// True if any `;`-separated transport in the address is usable or unverifiable.
+fn is_bus_address_reachable(
+    address: &str,
+    socket_exists: &impl Fn(&std::path::Path) -> bool,
+) -> bool {
+    address.split(';').any(|transport| {
+        if let Some(rest) = transport.strip_prefix("unix:") {
+            let value_of = |key: &str| {
+                rest.split(',')
+                    .find_map(|pair| pair.strip_prefix(key))
+                    .filter(|value| !value.is_empty())
+            };
+            if let Some(path) = value_of("path=") {
+                return socket_exists(std::path::Path::new(path));
+            }
+            return value_of("abstract=").is_some();
+        }
+        transport.starts_with("tcp:")
+    })
+}
+
+/// Read DBUS_SESSION_BUS_ADDRESS from the newest gnome-shell of the current user.
+///
+/// Fallback for [`resolve_session_bus_address`]; restricted to our own uid so
+/// other users' shells are never picked.
 pub(crate) fn fresh_gnome_dbus_address() -> Option<String> {
     use std::fs;
 
-    // Find gnome-shell PID
+    let uid = crate::sys::current_uid();
     let output = Command::new("pgrep")
-        .args(["-n", "gnome-shell"])
+        .args(["-n", "-u", &uid.to_string(), "gnome-shell"])
         .output()
         .ok()?;
 
@@ -802,6 +879,103 @@ pub fn paste_key_to_wtype_args(paste_key: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // --- resolve_session_bus_address ---
+
+    const EXPLICIT: &str = "unix:path=/tmp/nested/bus,guid=abc";
+    const FOUND: &str = "unix:path=/run/user/1000/bus";
+
+    fn resolve(current: Option<&str>, socket_alive: bool, lookup: Option<&str>) -> Option<String> {
+        resolve_session_bus_address(current, |_| socket_alive, || lookup.map(str::to_string))
+    }
+
+    #[test]
+    fn test_resolve_bus_address_table() {
+        let abstract_addr = "unix:abstract=/tmp/dbus-x";
+        let tcp_addr = "tcp:host=h,port=1";
+        // (name, current, socket alive, lookup result, expected)
+        let cases = [
+            (
+                "explicit alive kept",
+                Some(EXPLICIT),
+                true,
+                Some(FOUND),
+                Some(EXPLICIT),
+            ),
+            (
+                "explicit dead falls back",
+                Some(EXPLICIT),
+                false,
+                Some(FOUND),
+                Some(FOUND),
+            ),
+            (
+                "explicit dead, no lookup keeps current",
+                Some(EXPLICIT),
+                false,
+                None,
+                Some(EXPLICIT),
+            ),
+            ("unset falls back", None, true, Some(FOUND), Some(FOUND)),
+            ("unset, no lookup stays unset", None, true, None, None),
+            ("empty falls back", Some(""), true, Some(FOUND), Some(FOUND)),
+            (
+                "abstract kept",
+                Some(abstract_addr),
+                false,
+                Some(FOUND),
+                Some(abstract_addr),
+            ),
+            (
+                "tcp kept",
+                Some(tcp_addr),
+                false,
+                Some(FOUND),
+                Some(tcp_addr),
+            ),
+            (
+                "malformed falls back",
+                Some("garbage"),
+                true,
+                Some(FOUND),
+                Some(FOUND),
+            ),
+            (
+                "unix without path falls back",
+                Some("unix:path="),
+                true,
+                Some(FOUND),
+                Some(FOUND),
+            ),
+        ];
+        for (name, current, alive, lookup, expected) in cases {
+            assert_eq!(
+                resolve(current, alive, lookup).as_deref(),
+                expected,
+                "case: {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_resolve_bus_address_checks_parsed_socket_path() {
+        let resolved = resolve_session_bus_address(
+            Some(EXPLICIT),
+            |path| path == std::path::Path::new("/tmp/nested/bus"),
+            || Some(FOUND.to_string()),
+        );
+        assert_eq!(resolved.as_deref(), Some(EXPLICIT));
+    }
+
+    #[test]
+    fn test_resolve_bus_address_skips_lookup_when_explicit_alive() {
+        let resolved = resolve_session_bus_address(
+            Some(EXPLICIT),
+            |_| true,
+            || panic!("lookup must not run for a reachable explicit address"),
+        );
+        assert_eq!(resolved.as_deref(), Some(EXPLICIT));
+    }
 
     // --- classify_app_id ---
 
@@ -1182,35 +1356,63 @@ mod tests {
         let _ = is_gnome_desktop();
     }
 
-    // --- Circuit breaker ---
+    // --- Detection state (each test owns its instance) ---
 
-    #[test]
-    fn test_circuit_breaker_flags_are_false_by_default() {
-        // Reset first to avoid cross-test interference from parallel runs
-        reset_detection_cache();
-        assert!(!SWAYMSG_BROKEN.load(Ordering::Relaxed));
-        assert!(!HYPRCTL_BROKEN.load(Ordering::Relaxed));
-        assert!(!GNOME_DBUS_BROKEN.load(Ordering::Relaxed));
-        assert!(!GNOME_INTROSPECT_BROKEN.load(Ordering::Relaxed));
-        assert!(!VOICSH_EXTENSION_BROKEN.load(Ordering::Relaxed));
+    fn flags(state: &DetectionState) -> [&AtomicBool; 7] {
+        [
+            &state.swaymsg_broken,
+            &state.hyprctl_broken,
+            &state.gnome_dbus_broken,
+            &state.gnome_introspect_broken,
+            &state.voicsh_extension_broken,
+            &state.paste_logged,
+            &state.fallback_logged,
+        ]
+    }
+
+    fn flag_values(state: &DetectionState) -> Vec<bool> {
+        flags(state)
+            .iter()
+            .map(|flag| flag.load(Ordering::Relaxed))
+            .collect()
+    }
+
+    fn set_all_flags(state: &DetectionState) {
+        for flag in flags(state) {
+            flag.store(true, Ordering::Relaxed);
+        }
     }
 
     #[test]
-    fn test_reset_detection_cache() {
-        // Set all flags to true
-        SWAYMSG_BROKEN.store(true, Ordering::Relaxed);
-        HYPRCTL_BROKEN.store(true, Ordering::Relaxed);
-        GNOME_DBUS_BROKEN.store(true, Ordering::Relaxed);
-        GNOME_INTROSPECT_BROKEN.store(true, Ordering::Relaxed);
-        VOICSH_EXTENSION_BROKEN.store(true, Ordering::Relaxed);
+    fn test_detection_state_flags_are_false_by_default() {
+        assert_eq!(flag_values(&DetectionState::default()), vec![false; 7]);
+    }
 
-        reset_detection_cache();
+    #[test]
+    fn test_reset_flags_clears_flags_but_keeps_toolkit_cache() {
+        let state = DetectionState::default();
+        set_all_flags(&state);
+        state.toolkit_cache.lock().unwrap().insert(1, Toolkit::Gtk4);
 
-        assert!(!SWAYMSG_BROKEN.load(Ordering::Relaxed));
-        assert!(!HYPRCTL_BROKEN.load(Ordering::Relaxed));
-        assert!(!GNOME_DBUS_BROKEN.load(Ordering::Relaxed));
-        assert!(!GNOME_INTROSPECT_BROKEN.load(Ordering::Relaxed));
-        assert!(!VOICSH_EXTENSION_BROKEN.load(Ordering::Relaxed));
+        state.reset_flags();
+
+        assert_eq!(flag_values(&state), vec![false; 7]);
+        assert_eq!(
+            state.toolkit_cache.lock().unwrap().get(&1),
+            Some(&Toolkit::Gtk4)
+        );
+    }
+
+    #[test]
+    fn test_reset_all_clears_flags_and_toolkit_cache() {
+        let state = DetectionState::default();
+        set_all_flags(&state);
+        state.toolkit_cache.lock().unwrap().insert(1, Toolkit::Gtk4);
+
+        state.reset_all();
+
+        assert_eq!(flag_values(&state), vec![false; 7]);
+        assert!(state.toolkit_cache.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -1404,23 +1606,6 @@ mod tests {
     fn test_extract_gvariant_uint32_no_match() {
         let text = "'app-id': <'foo'>";
         assert_eq!(extract_gvariant_uint32(text, "'pid': <uint32 "), None);
-    }
-
-    // --- Toolkit cache ---
-
-    #[test]
-    fn test_reset_detection_cache_clears_toolkit_cache() {
-        // Insert a value into the toolkit cache
-        if let Ok(mut cache) = TOOLKIT_CACHE.lock() {
-            cache.insert(99999, Toolkit::Gtk4);
-        }
-        reset_detection_cache();
-        if let Ok(cache) = TOOLKIT_CACHE.lock() {
-            assert!(
-                cache.is_empty(),
-                "Toolkit cache should be empty after reset"
-            );
-        }
     }
 
     // --- voicsh extension D-Bus response parsing ---

@@ -160,6 +160,10 @@ Good for: icon states, menu rendering, styles, IPC (socket connect, toggle, stat
 
 **Requirements**: `gnome-shell`, `glib-compile-schemas`, and on GNOME 49+ also `mutter-dev-bin` (`sudo apt install mutter-dev-bin`). Uses `--devkit` on GNOME 49+, `--nested` on 45-48.
 
+### Testing Against a Nested Session
+
+voicsh respects an explicitly set, reachable `DBUS_SESSION_BUS_ADDRESS` (e.g. from `dbus-run-session`) and only looks up the host `gnome-shell` when it is unset or stale. Set `XDG_CACHE_HOME` to a scratch directory so the portal restore token (rewritten on every start) of your real session is untouched.
+
 ### Real Session (end-to-end testing)
 
 For testing text injection, install the extension in your real session and log out/in:
