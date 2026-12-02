@@ -2,12 +2,14 @@
 //!
 //! Uses research-based thresholds to find natural break points in speech,
 //! becoming more aggressive about finding gaps as speech duration increases.
+//!
+//! All durations are stream time (samples / `sample_rate`), never wall-clock time,
+//! so the same audio yields the same chunks whether it is fed in real time (mic)
+//! or faster (file, pipe).
 
-use crate::audio::vad::{Clock, SystemClock};
+use crate::audio::vad::samples_to_ms;
 use crate::defaults;
 use std::collections::VecDeque;
-use std::sync::Arc;
-use std::time::Instant;
 
 /// Configuration for the adaptive chunker.
 #[derive(Debug, Clone)]
@@ -48,9 +50,10 @@ enum ChunkerState {
     Idle,
     /// Accumulating speech audio
     Accumulating {
+        /// Pre-speech samples followed by everything fed since speech started.
         samples: Vec<i16>,
-        speech_start: Instant,
-        silence_start: Option<Instant>,
+        /// Number of leading pre-speech samples; excluded from the speech duration.
+        pre_speech_len: usize,
     },
 }
 
@@ -58,7 +61,6 @@ enum ChunkerState {
 pub struct AdaptiveChunker {
     config: AdaptiveChunkerConfig,
     state: ChunkerState,
-    clock: Arc<dyn Clock>,
     /// Ring buffer holding recent silence samples while idle.
     pre_buffer: VecDeque<i16>,
     /// Pre-buffer capacity in samples (calculated once at construction).
@@ -67,20 +69,22 @@ pub struct AdaptiveChunker {
 
 impl AdaptiveChunker {
     pub fn new(config: AdaptiveChunkerConfig) -> Self {
-        Self::with_clock(config, Arc::new(SystemClock))
-    }
-
-    /// Creates a new chunker with an injectable clock.
-    pub fn with_clock(config: AdaptiveChunkerConfig, clock: Arc<dyn Clock>) -> Self {
         let pre_buffer_capacity =
             (config.pre_speech_ms as usize * config.sample_rate as usize) / 1000;
         Self {
             config,
             state: ChunkerState::Idle,
-            clock,
             pre_buffer: VecDeque::with_capacity(pre_buffer_capacity),
             pre_buffer_capacity,
         }
+    }
+
+    /// Returns a fresh chunker whose durations are measured at `sample_rate`.
+    pub fn with_sample_rate(self, sample_rate: u32) -> Self {
+        Self::new(AdaptiveChunkerConfig {
+            sample_rate,
+            ..self.config
+        })
     }
 
     /// Feed a frame with VAD annotation. Returns Some(chunk) when ready to emit.
@@ -88,7 +92,7 @@ impl AdaptiveChunker {
     /// # Arguments
     /// * `is_speech` - VAD says this frame contains speech
     /// * `samples` - Audio samples
-    /// * `current_silence_ms` - How long silence has been detected (from VAD)
+    /// * `current_silence_ms` - Stream time of trailing silence, including this frame
     pub fn feed(
         &mut self,
         is_speech: bool,
@@ -98,13 +102,13 @@ impl AdaptiveChunker {
         match &mut self.state {
             ChunkerState::Idle => {
                 if is_speech {
-                    let mut initial = Vec::with_capacity(self.pre_buffer.len() + samples.len());
+                    let pre_speech_len = self.pre_buffer.len();
+                    let mut initial = Vec::with_capacity(pre_speech_len + samples.len());
                     initial.extend(self.pre_buffer.drain(..));
                     initial.extend_from_slice(samples);
                     self.state = ChunkerState::Accumulating {
                         samples: initial,
-                        speech_start: self.clock.now(),
-                        silence_start: None,
+                        pre_speech_len,
                     };
                 } else if self.pre_buffer_capacity > 0 {
                     self.pre_buffer.extend(samples.iter().copied());
@@ -120,21 +124,16 @@ impl AdaptiveChunker {
             }
             ChunkerState::Accumulating {
                 samples: buffer,
-                speech_start,
-                silence_start,
+                pre_speech_len,
             } => {
                 // Always add samples to buffer
                 buffer.extend_from_slice(samples);
 
-                // Update silence tracking
-                if is_speech {
-                    *silence_start = None;
-                } else if silence_start.is_none() {
-                    *silence_start = Some(self.clock.now());
-                }
-
-                // Calculate current duration
-                let duration_ms = self.clock.now().duration_since(*speech_start).as_millis() as u32;
+                // Stream time since speech started, including this frame
+                let duration_ms = samples_to_ms(
+                    (buffer.len() - *pre_speech_len) as u64,
+                    self.config.sample_rate,
+                );
 
                 // Calculate required gap inline (to avoid borrow conflict with self.state)
                 let required_gap = Self::calculate_required_gap_static(
@@ -251,13 +250,8 @@ impl AdaptiveChunker {
     pub fn accumulated_duration_ms(&self) -> u32 {
         match &self.state {
             ChunkerState::Idle => 0,
-            ChunkerState::Accumulating {
-                samples,
-                speech_start: _,
-                silence_start: _,
-            } => {
-                let num_samples = samples.len() as u32;
-                (num_samples * 1000) / self.config.sample_rate
+            ChunkerState::Accumulating { samples, .. } => {
+                samples_to_ms(samples.len() as u64, self.config.sample_rate)
             }
         }
     }
@@ -266,8 +260,6 @@ impl AdaptiveChunker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::vad::MockClock;
-    use std::time::Duration;
 
     fn make_test_config() -> AdaptiveChunkerConfig {
         AdaptiveChunkerConfig {
@@ -335,63 +327,93 @@ mod tests {
     #[test]
     fn test_emits_on_gap_threshold() {
         let config = make_test_config();
-        let clock = MockClock::new();
-        let mut chunker = AdaptiveChunker::with_clock(config, Arc::new(clock.clone()));
+        let mut chunker = AdaptiveChunker::new(config);
 
-        // Generate enough samples to exceed target duration
-        let samples_per_feed = 16000; // 1 second of audio at 16kHz
-        let samples: Vec<i16> = (0..samples_per_feed).map(|i| i as i16).collect();
+        let second: Vec<i16> = (0..16000).map(|i| i as i16).collect();
+        let tenth = vec![0i16; 1600]; // 100 ms at 16 kHz
 
-        // Feed speech for 3 seconds, advancing clock by 1s per iteration
+        // 3 s of speech: still below max, no silence yet
         for _ in 0..3 {
-            let result = chunker.feed(true, &samples, 0);
-            assert!(result.is_none());
-            clock.advance(Duration::from_millis(1001));
+            assert_eq!(chunker.feed(true, &second, 0), None);
         }
 
-        // At 3000ms, required gap is 250ms
-        // Feed silence with 250ms gap - should emit
+        // Speech duration 3100 ms -> required gap 230 ms; 229 ms is not enough
+        assert_eq!(chunker.feed(false, &tenth, 229), None);
+
+        // Speech duration 3200 ms -> required gap 210 ms; 210 ms emits
         let chunk = chunker
-            .feed(false, &samples, 250)
+            .feed(false, &tenth, 210)
             .expect("should emit when silence >= required gap");
-        assert!(
-            !chunk.is_empty(),
-            "emitted chunk should contain accumulated samples"
-        );
-        // 3 speech feeds + 1 silence feed (samples are always appended before emit check)
-        assert_eq!(
-            chunk.len(),
-            4 * samples_per_feed,
-            "should contain 3 speech feeds plus the triggering silence feed"
-        );
+        // Samples are always appended before the emit check
+        assert_eq!(chunk.len(), 3 * 16000 + 2 * 1600);
+        assert_eq!(chunk[..16000], second[..]);
     }
 
     #[test]
     fn test_emits_on_max_duration() {
         let config = make_test_config();
-        let clock = MockClock::new();
-        let mut chunker = AdaptiveChunker::with_clock(config, Arc::new(clock.clone()));
+        let mut chunker = AdaptiveChunker::new(config);
 
-        let samples_per_feed = 16000; // 1 second
-        let samples: Vec<i16> = (0..samples_per_feed).map(|i| i as i16).collect();
+        let samples: Vec<i16> = (0..16000).map(|i| i as i16).collect(); // 1 s
 
-        // Feed speech for max duration (6 seconds), advancing clock per iteration
-        for i in 0..6 {
-            let result = chunker.feed(true, &samples, 0);
-            if i < 5 {
-                assert!(result.is_none(), "Should not emit before max duration");
-            }
-            clock.advance(Duration::from_millis(1001));
+        // 1 s .. 5 s of speech: below max_chunk_ms (6000)
+        for second in 1..=5 {
+            assert_eq!(
+                chunker.feed(true, &samples, 0),
+                None,
+                "should not emit at {second} s"
+            );
         }
 
-        // Next feed should force emit (at max duration)
+        // 6 s of speech reaches max_chunk_ms and forces an emit
         let chunk = chunker
             .feed(true, &samples, 0)
             .expect("should force emit at max duration");
-        assert!(
-            !chunk.is_empty(),
-            "force-emitted chunk should contain accumulated samples"
-        );
+        assert_eq!(chunk.len(), 6 * 16000);
+        assert_eq!(chunker.accumulated_duration_ms(), 0, "idle after emit");
+    }
+
+    #[test]
+    fn test_speech_duration_excludes_pre_speech_buffer() {
+        let config = AdaptiveChunkerConfig {
+            max_chunk_ms: 5050,
+            pre_speech_ms: 100,
+            ..make_test_config()
+        };
+        let mut chunker = AdaptiveChunker::new(config);
+
+        let pre_speech = vec![7i16; 1600]; // 100 ms
+        let second = vec![42i16; 16000];
+        assert_eq!(chunker.feed(false, &pre_speech, 0), None);
+
+        // 5000 ms of speech + 100 ms pre-speech: only speech counts toward max_chunk_ms
+        for _ in 0..5 {
+            assert_eq!(chunker.feed(true, &second, 0), None);
+        }
+        assert_eq!(chunker.accumulated_duration_ms(), 5100);
+
+        // 6000 ms of speech >= 5050 ms forces the emit
+        let chunk = chunker
+            .feed(true, &second, 0)
+            .expect("should force emit past max_chunk_ms");
+        assert_eq!(chunk.len(), 1600 + 6 * 16000);
+        assert_eq!(chunk[0], 7, "chunk starts with the pre-speech buffer");
+    }
+
+    #[test]
+    fn test_with_sample_rate_measures_durations_at_that_rate() {
+        // 48000 samples are 1 s at 48 kHz but 3 s at the 16 kHz default.
+        let mut chunker = AdaptiveChunker::new(make_test_config()).with_sample_rate(48000);
+        let second_48k = vec![42i16; 48000];
+
+        for _ in 0..5 {
+            assert_eq!(chunker.feed(true, &second_48k, 0), None);
+        }
+        assert_eq!(chunker.accumulated_duration_ms(), 5000);
+        let chunk = chunker
+            .feed(true, &second_48k, 0)
+            .expect("6 s at 48 kHz reaches max_chunk_ms");
+        assert_eq!(chunk.len(), 6 * 48000);
     }
 
     #[test]
@@ -502,28 +524,24 @@ mod tests {
             min_gap_ms: 80,
             ..make_test_config()
         };
-        let clock = MockClock::new();
-        let mut chunker = AdaptiveChunker::with_clock(config, Arc::new(clock.clone()));
+        let mut chunker = AdaptiveChunker::new(config);
 
         let samples: Vec<i16> = (0..16000).map(|i| i as i16).collect();
+        let tenth = vec![0i16; 1600]; // 100 ms
 
         // Feed 3 seconds of speech
         for _ in 0..3 {
-            chunker.feed(true, &samples, 0);
-            clock.advance(Duration::from_millis(1000));
+            assert_eq!(chunker.feed(true, &samples, 0), None);
         }
 
-        // At 3000ms, required_gap=250ms which is above post_speech_ms=150ms
-        // So 250ms silence should emit
-        let result = chunker.feed(false, &samples, 250);
-        let chunk = result.expect("should emit when silence >= max(required_gap, post_speech_ms)");
+        // At 3100 ms required_gap=230 ms, above post_speech_ms=150 ms: 200 ms is not enough
+        assert_eq!(chunker.feed(false, &tenth, 200), None);
 
-        assert!(!chunk.is_empty(), "emitted chunk should not be empty");
-        assert!(
-            chunk.len() >= 48000,
-            "should contain at least 3s of speech samples, got {}",
-            chunk.len()
-        );
+        // At 3200 ms required_gap=210 ms: 300 ms emits
+        let chunk = chunker
+            .feed(false, &tenth, 300)
+            .expect("should emit when silence >= max(required_gap, post_speech_ms)");
+        assert_eq!(chunk.len(), 3 * 16000 + 2 * 1600);
     }
 
     #[test]
@@ -533,35 +551,29 @@ mod tests {
             post_speech_ms: 150,
             ..make_test_config()
         };
-        let clock = MockClock::new();
-        let mut chunker = AdaptiveChunker::with_clock(config, Arc::new(clock.clone()));
+        let mut chunker = AdaptiveChunker::new(config);
 
         let samples: Vec<i16> = (0..16000).map(|i| i as i16).collect();
+        let tenth = vec![0i16; 1600]; // 100 ms
 
         // Feed 5 seconds of speech (well past target, gap shrinks toward floor of 80ms)
         for _ in 0..5 {
-            chunker.feed(true, &samples, 0);
-            clock.advance(Duration::from_millis(1000));
+            assert_eq!(chunker.feed(true, &samples, 0), None);
         }
 
-        // At 5000ms, required_gap=80ms (floor). But post_speech_ms=150ms.
-        // 100ms silence should NOT emit (100 < 150)
-        let result = chunker.feed(false, &samples, 100);
-        assert!(
-            result.is_none(),
+        // At 5100 ms required_gap=80 ms (floor), but post_speech_ms=150 ms.
+        // 100 ms silence should NOT emit (100 < 150)
+        assert_eq!(
+            chunker.feed(false, &tenth, 100),
+            None,
             "should not emit when silence < post_speech_ms"
         );
 
-        // 150ms silence SHOULD emit
-        let result = chunker.feed(false, &samples, 150);
-        let chunk = result.expect("should emit when silence >= post_speech_ms");
-
-        assert!(!chunk.is_empty(), "emitted chunk should not be empty");
-        assert!(
-            chunk.len() >= 5 * 16000,
-            "should contain at least 5s of speech samples, got {}",
-            chunk.len()
-        );
+        // 150 ms silence SHOULD emit
+        let chunk = chunker
+            .feed(false, &tenth, 150)
+            .expect("should emit when silence >= post_speech_ms");
+        assert_eq!(chunk.len(), 5 * 16000 + 2 * 1600);
     }
 
     #[test]
