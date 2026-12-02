@@ -20,7 +20,10 @@ pub type BufferGauge = Box<dyn Fn() -> (usize, usize) + Send + Sync>;
 
 /// VAD station that processes audio frames and annotates them with speech detection.
 pub struct VadStation {
-    vad: Vad<Arc<dyn Clock>>,
+    /// Speech detection; all its durations are stream time (samples / `sample_rate`).
+    vad: Vad,
+    /// Wall clock for the `vad_start` latency metric only; never drives VAD decisions.
+    clock: Arc<dyn Clock>,
     show_levels: bool,
     auto_level: bool,
     level_history: VecDeque<f32>,
@@ -46,10 +49,11 @@ impl VadStation {
         Self::with_clock(config, Arc::new(SystemClock))
     }
 
-    /// Creates a new VAD station with an injectable clock.
+    /// Creates a new VAD station with an injectable clock for latency metrics.
     pub fn with_clock(config: VadConfig, clock: Arc<dyn Clock>) -> Self {
         Self {
-            vad: Vad::with_clock(config, clock),
+            vad: Vad::new(config),
+            clock,
             show_levels: false,
             auto_level: false,
             level_history: VecDeque::new(),
@@ -216,7 +220,7 @@ impl Station for VadStation {
                 frame.timestamp,
                 is_speech,
                 result.level,
-                std::time::Instant::now(),
+                self.clock.now(),
             )
         } else {
             VadFrame::new(frame.samples, frame.timestamp, is_speech, result.level)

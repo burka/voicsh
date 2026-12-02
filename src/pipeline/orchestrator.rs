@@ -884,11 +884,9 @@ mod tests {
         let handle = pipeline.start(audio_source, transcriber, sink).unwrap();
         assert!(handle.is_running());
 
-        // Let all 30 frames push (30 * 16ms ≈ 480ms), advance clock in steps
-        for _ in 0..4 {
-            thread::sleep(Duration::from_millis(200));
-            mock_clock.advance(Duration::from_millis(400));
-        }
+        // Let all frames flow (the audio thread paces them). VAD and chunker
+        // run on stream time, so the injected clock needs no advancing.
+        thread::sleep(Duration::from_millis(800));
 
         let result = handle.stop();
         assert_eq!(result, Some("hello".to_string()));
@@ -932,11 +930,9 @@ mod tests {
         let handle = pipeline.start(audio_source, transcriber, sink).unwrap();
         assert!(handle.is_running());
 
-        // Let all 30 frames push (30 * 16ms ≈ 480ms), advance clock in steps
-        for _ in 0..4 {
-            thread::sleep(Duration::from_millis(200));
-            mock_clock.advance(Duration::from_millis(400));
-        }
+        // Let all frames flow (the audio thread paces them). VAD and chunker
+        // run on stream time, so the injected clock needs no advancing.
+        thread::sleep(Duration::from_millis(800));
 
         let result = handle.stop();
         assert_eq!(result, Some("hello".to_string()));
@@ -1068,7 +1064,6 @@ mod tests {
 
         // Brief wait to allow some frames to flow
         thread::sleep(Duration::from_millis(50));
-        mock_clock.advance(Duration::from_millis(50));
 
         // Stop immediately
         let result = handle.stop();
@@ -1108,7 +1103,6 @@ mod tests {
 
         // Let frames flow and source exhaust
         thread::sleep(Duration::from_millis(100));
-        mock_clock.advance(Duration::from_millis(500));
         thread::sleep(Duration::from_millis(100));
 
         let result = handle.stop();
@@ -1155,10 +1149,9 @@ mod tests {
             let handle = pipeline.start(audio_source, transcriber, sink).unwrap();
             assert!(handle.is_running());
 
-            for _ in 0..4 {
-                thread::sleep(Duration::from_millis(200));
-                mock_clock.advance(Duration::from_millis(400));
-            }
+            // Let all frames flow (the audio thread paces them). VAD and chunker
+            // run on stream time, so the injected clock needs no advancing.
+            thread::sleep(Duration::from_millis(800));
 
             let result = handle.stop();
             assert_eq!(
@@ -1221,10 +1214,9 @@ mod tests {
             .unwrap();
         assert!(handle.is_running());
 
-        for _ in 0..4 {
-            thread::sleep(Duration::from_millis(200));
-            mock_clock.advance(Duration::from_millis(400));
-        }
+        // Let all frames flow (the audio thread paces them). VAD and chunker
+        // run on stream time, so the injected clock needs no advancing.
+        thread::sleep(Duration::from_millis(800));
 
         let result = handle.stop();
         assert_eq!(
@@ -1273,10 +1265,9 @@ mod tests {
             .unwrap();
         assert!(handle.is_running());
 
-        for _ in 0..4 {
-            thread::sleep(Duration::from_millis(200));
-            mock_clock.advance(Duration::from_millis(400));
-        }
+        // Let all frames flow (the audio thread paces them). VAD and chunker
+        // run on stream time, so the injected clock needs no advancing.
+        thread::sleep(Duration::from_millis(800));
 
         let result = handle.stop();
         assert_eq!(
@@ -1334,11 +1325,9 @@ mod tests {
         let handle = pipeline.start(audio_source, transcriber, sink).unwrap();
         assert!(handle.is_running());
 
-        // Let all phases play out, advance clock for VAD timing
-        for _ in 0..4 {
-            thread::sleep(Duration::from_millis(200));
-            mock_clock.advance(Duration::from_millis(400));
-        }
+        // Let all frames flow (the audio thread paces them). VAD and chunker
+        // run on stream time, so the injected clock needs no advancing.
+        thread::sleep(Duration::from_millis(800));
 
         let result = handle.stop();
         assert_eq!(
