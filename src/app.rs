@@ -102,6 +102,7 @@ pub async fn run_pipe_command(
     if let Some(l) = language {
         config.stt.language = l;
     }
+    config.resolve_system_language();
 
     // Load model
     if verbosity >= 1 {
@@ -217,6 +218,7 @@ pub async fn run_record_command(record: RecordConfig) -> Result<()> {
     if fan_out {
         config.stt.fan_out = true;
     }
+    config.resolve_system_language();
 
     #[cfg(feature = "portal")]
     let portal = connect_portal(&config.injection.backend, quiet, verbosity).await?;

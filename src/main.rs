@@ -82,7 +82,8 @@ async fn main() -> Result<()> {
         }
         #[cfg(all(feature = "cpal-audio", feature = "model-download"))]
         Some(voicsh::cli::Commands::Daemon { socket }) => {
-            let config = load_config(cli.config.as_deref())?;
+            let mut config = load_config(cli.config.as_deref())?;
+            config.resolve_system_language();
             run_daemon(config, socket, cli.quiet, cli.verbose, cli.no_download).await?;
         }
         Some(voicsh::cli::Commands::Start { socket }) => {
@@ -303,6 +304,14 @@ async fn handle_models_command(
     Ok(())
 }
 
+/// Config as the daemon would run it: file (or defaults), environment
+/// overrides, then `stt.language = "system"` resolved.
+fn load_effective_config(path: &std::path::Path) -> Result<Config> {
+    let mut config = Config::load_or_default(path)?.with_env_overrides();
+    config.resolve_system_language();
+    Ok(config)
+}
+
 /// Handle configuration commands.
 fn handle_config_command(
     action: ConfigAction,
@@ -314,7 +323,7 @@ fn handle_config_command(
 
     match action {
         ConfigAction::Get { key } => {
-            let config = Config::load_or_default(&config_path)?.with_env_overrides();
+            let config = load_effective_config(&config_path)?;
             match config.get_value_by_path(&key) {
                 Ok(value) => println!("{}", value),
                 Err(e) => {
@@ -333,7 +342,7 @@ fn handle_config_command(
             );
         }
         ConfigAction::List { key, language } => {
-            let config = Config::load_or_default(&config_path)?.with_env_overrides();
+            let config = load_effective_config(&config_path)?;
 
             // Parse languages if provided
             let lang_codes: Option<Vec<&str>> = language
