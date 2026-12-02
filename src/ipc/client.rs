@@ -1,87 +1,183 @@
 //! IPC client for sending commands to the daemon.
 
 use crate::error::{Result, VoicshError};
-use crate::ipc::protocol::{Command, DaemonEvent, Response};
+use crate::ipc::protocol::{
+    Command, DaemonEvent, JOB_HEARTBEAT_INTERVAL, JobInfo, JobState, Response,
+};
 use std::path::Path;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
-/// Timeout for IPC operations (5 seconds)
-const IPC_TIMEOUT_SECS: u64 = 5;
+/// How long the daemon may take to accept a command and send its first reply.
+const IPC_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Send a command to the daemon via Unix socket with timeout.
+/// A job stream silent for this long means the daemon hung: a live daemon re-sends
+/// the job snapshot every [`JOB_HEARTBEAT_INTERVAL`].
+const JOB_STREAM_IDLE_TIMEOUT: Duration = JOB_HEARTBEAT_INTERVAL.saturating_mul(3);
+
+const CHECK_DAEMON_HINT: &str =
+    "Check the daemon with `voicsh status` and its log with: journalctl --user -u voicsh.service";
+
+/// Send a quick command to the daemon and wait for its single reply.
 ///
-/// # Arguments
-/// * `socket_path` - Path to the Unix socket
-/// * `command` - Command to send
-///
-/// # Returns
-/// Response from daemon or error
+/// The whole exchange must finish within [`IPC_TIMEOUT`]; long-running work such as
+/// file transcription uses [`transcribe_file`] instead.
 ///
 /// # Errors
 /// Returns `VoicshError::IpcConnection` if connection fails or times out
 /// Returns `VoicshError::IpcProtocol` if serialization/deserialization fails
 pub async fn send_command(socket_path: &Path, command: Command) -> Result<Response> {
-    let timeout = tokio::time::Duration::from_secs(IPC_TIMEOUT_SECS);
-
-    tokio::time::timeout(timeout, send_command_inner(socket_path, command))
+    tokio::time::timeout(IPC_TIMEOUT, send_command_inner(socket_path, command))
         .await
         .map_err(|_| VoicshError::IpcConnection {
-            message: format!("Command timed out after {} seconds", IPC_TIMEOUT_SECS),
+            message: format!("Command timed out after {} seconds", IPC_TIMEOUT.as_secs()),
         })?
 }
 
-/// Helper to convert IO errors to IPC connection errors with context.
+/// Convert IO errors to IPC connection errors with context.
 fn ipc_io_error(context: &str, e: std::io::Error) -> VoicshError {
     VoicshError::IpcConnection {
         message: format!("{}: {}", context, e),
     }
 }
 
-/// Internal implementation of send_command without timeout wrapper.
 async fn send_command_inner(socket_path: &Path, command: Command) -> Result<Response> {
-    // Connect to daemon socket
+    let (mut reader, _writer) = connect_and_send(socket_path, &command).await?;
+    read_response(&mut reader)
+        .await?
+        .ok_or_else(|| VoicshError::IpcConnection {
+            message: "Daemon closed the connection without replying".to_string(),
+        })
+}
+
+/// Connect to the daemon and send one newline-terminated JSON command.
+///
+/// The write half is returned so the caller keeps the connection fully open while reading.
+async fn connect_and_send(
+    socket_path: &Path,
+    command: &Command,
+) -> Result<(BufReader<OwnedReadHalf>, OwnedWriteHalf)> {
     let stream = UnixStream::connect(socket_path)
         .await
         .map_err(|e| ipc_io_error("Failed to connect to daemon", e))?;
-
     let (reader, mut writer) = stream.into_split();
-    let mut reader = BufReader::new(reader);
 
-    // Serialize and send command
-    let command_json = command.to_json().map_err(|e| VoicshError::IpcProtocol {
+    let mut command_json = command.to_json().map_err(|e| VoicshError::IpcProtocol {
         message: format!("Failed to serialize command: {}", e),
     })?;
-
+    command_json.push('\n');
     writer
         .write_all(command_json.as_bytes())
         .await
         .map_err(|e| ipc_io_error("Failed to write command", e))?;
-
-    writer
-        .write_all(b"\n")
-        .await
-        .map_err(|e| ipc_io_error("Failed to write newline", e))?;
-
     writer
         .flush()
         .await
         .map_err(|e| ipc_io_error("Failed to flush writer", e))?;
 
-    // Read response
-    let mut response_line = String::new();
-    reader
-        .read_line(&mut response_line)
+    Ok((BufReader::new(reader), writer))
+}
+
+/// Read the next response line; `None` when the daemon closed the connection.
+async fn read_response(reader: &mut BufReader<OwnedReadHalf>) -> Result<Option<Response>> {
+    let mut line = String::new();
+    let read = reader
+        .read_line(&mut line)
         .await
         .map_err(|e| ipc_io_error("Failed to read response", e))?;
-
-    // Deserialize response
-    let response =
-        Response::from_json(response_line.trim()).map_err(|e| VoicshError::IpcProtocol {
+    if read == 0 {
+        return Ok(None);
+    }
+    Response::from_json(line.trim())
+        .map(Some)
+        .map_err(|e| VoicshError::IpcProtocol {
             message: format!("Failed to deserialize response: {}", e),
-        })?;
+        })
+}
 
-    Ok(response)
+/// Transcribe a WAV file on the daemon and wait for the finished job's text.
+///
+/// There is no total deadline: a long file may take as long as it needs. A dead or hung
+/// daemon still fails fast — the first reply must arrive within [`IPC_TIMEOUT`], and after
+/// that the job stream must not stay silent for [`JOB_STREAM_IDLE_TIMEOUT`].
+///
+/// # Errors
+/// `IpcConnection` when the daemon is unreachable, silent, or closes the stream early;
+/// `Transcription` when the job fails, is canceled, or expires.
+pub async fn transcribe_file(socket_path: &Path, wav_path: &str) -> Result<String> {
+    let command = Command::SubmitTranscribeFile {
+        path: wav_path.to_string(),
+        subscribe: true,
+    };
+    let (mut reader, _writer) =
+        tokio::time::timeout(IPC_TIMEOUT, connect_and_send(socket_path, &command))
+            .await
+            .map_err(|_| silent_daemon_error(IPC_TIMEOUT))?
+            .map_err(|e| match e {
+                VoicshError::IpcConnection { message } => VoicshError::IpcConnection {
+                    message: format!(
+                        "{message}. Is the daemon running? Start it with: voicsh daemon \
+                         (or: systemctl --user start voicsh.service)"
+                    ),
+                },
+                other => other,
+            })?;
+
+    let mut patience = IPC_TIMEOUT;
+    loop {
+        let response = tokio::time::timeout(patience, read_response(&mut reader))
+            .await
+            .map_err(|_| silent_daemon_error(patience))??;
+        patience = JOB_STREAM_IDLE_TIMEOUT;
+        match response {
+            Some(Response::JobUpdate { job }) if job.state.is_terminal() => {
+                return finished_job_text(job);
+            }
+            Some(Response::JobUpdate { .. }) => {}
+            Some(Response::Error { message }) => {
+                return Err(VoicshError::Transcription { message });
+            }
+            Some(other) => {
+                return Err(VoicshError::IpcProtocol {
+                    message: format!(
+                        "Unexpected reply to a file transcription request: {other:?}. \
+                         Make sure the daemon runs the same voicsh version as this client."
+                    ),
+                });
+            }
+            None => {
+                return Err(VoicshError::IpcConnection {
+                    message: format!(
+                        "Daemon closed the connection before the transcription finished. \
+                         {CHECK_DAEMON_HINT}"
+                    ),
+                });
+            }
+        }
+    }
+}
+
+fn silent_daemon_error(waited: Duration) -> VoicshError {
+    VoicshError::IpcConnection {
+        message: format!(
+            "Daemon sent nothing for {} seconds and seems hung. {CHECK_DAEMON_HINT}; \
+             restart it with: systemctl --user restart voicsh.service (or re-run: voicsh daemon)",
+            waited.as_secs()
+        ),
+    }
+}
+
+fn finished_job_text(job: JobInfo) -> Result<String> {
+    match job.state {
+        JobState::Done => Ok(job.text.unwrap_or_default()),
+        state => Err(VoicshError::Transcription {
+            message: job.error.unwrap_or_else(|| {
+                format!("Job ended as {state:?} without details. {CHECK_DAEMON_HINT}")
+            }),
+        }),
+    }
 }
 
 /// Connect to daemon and stream events via Follow command.
@@ -90,32 +186,7 @@ pub async fn follow<F>(socket_path: &Path, mut on_event: F) -> Result<()>
 where
     F: FnMut(DaemonEvent),
 {
-    // Connect to daemon socket
-    let stream = UnixStream::connect(socket_path)
-        .await
-        .map_err(|e| ipc_io_error("Failed to connect to daemon", e))?;
-
-    let (reader, mut writer) = stream.into_split();
-    let mut reader = BufReader::new(reader);
-
-    // Send Follow command
-    let command_json = Command::Follow
-        .to_json()
-        .map_err(|e| VoicshError::IpcProtocol {
-            message: format!("Failed to serialize command: {}", e),
-        })?;
-    writer
-        .write_all(command_json.as_bytes())
-        .await
-        .map_err(|e| ipc_io_error("Failed to write command", e))?;
-    writer
-        .write_all(b"\n")
-        .await
-        .map_err(|e| ipc_io_error("Failed to write newline", e))?;
-    writer
-        .flush()
-        .await
-        .map_err(|e| ipc_io_error("Failed to flush writer", e))?;
+    let (mut reader, _writer) = connect_and_send(socket_path, &Command::Follow).await?;
 
     // Read events in a loop (newline-delimited JSON)
     let mut line = String::new();
@@ -676,5 +747,204 @@ mod tests {
             .count();
 
         assert_eq!(success_count, 20, "All 20 rapid commands should succeed");
+    }
+
+    /// How a scripted daemon ends the job stream after its last reply.
+    #[derive(Clone, Copy)]
+    enum StreamEnd {
+        KeepOpen,
+        Close,
+    }
+
+    fn job(state: JobState, text: Option<&str>, error: Option<&str>) -> Response {
+        Response::JobUpdate {
+            job: JobInfo {
+                job_id: "job-1".to_string(),
+                state,
+                path: "/audio/long.wav".to_string(),
+                created_at_ms: 0,
+                updated_at_ms: 0,
+                started_at_ms: None,
+                finished_at_ms: None,
+                text: text.map(str::to_string),
+                error: error.map(str::to_string),
+            },
+        }
+    }
+
+    /// Accepts one connection, checks the submitted command, then sends each reply after
+    /// its delay in seconds (virtual time).
+    async fn serve_script(listener: tokio::net::UnixListener, replies: Script, end: StreamEnd) {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (reader, mut writer) = stream.into_split();
+        let mut command_line = String::new();
+        BufReader::new(reader)
+            .read_line(&mut command_line)
+            .await
+            .unwrap();
+        assert_eq!(
+            Command::from_json(command_line.trim()).unwrap(),
+            Command::SubmitTranscribeFile {
+                path: "/audio/long.wav".to_string(),
+                subscribe: true,
+            }
+        );
+        for (delay_secs, reply) in replies {
+            tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+            let mut json = reply.to_json().unwrap();
+            json.push('\n');
+            writer.write_all(json.as_bytes()).await.unwrap();
+        }
+        if let StreamEnd::KeepOpen = end {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    fn hung_daemon_message(seconds: u64) -> String {
+        format!(
+            "IPC connection failed: Daemon sent nothing for {seconds} seconds and seems hung. \
+             {CHECK_DAEMON_HINT}; restart it with: systemctl --user restart voicsh.service \
+             (or re-run: voicsh daemon)"
+        )
+    }
+
+    /// Scripted daemon replies, each sent after its delay in seconds.
+    type Script = Vec<(u64, Response)>;
+    type Outcome = std::result::Result<&'static str, String>;
+
+    #[tokio::test(start_paused = true)]
+    async fn transcribe_file_waits_for_the_terminal_job_state() {
+        // (case, scripted replies as (delay seconds, reply), stream end, expected outcome)
+        let cases: Vec<(&str, Script, StreamEnd, Outcome)> = vec![
+            (
+                "done right away",
+                vec![(0, job(JobState::Done, Some("hello world"), None))],
+                StreamEnd::KeepOpen,
+                Ok("hello world"),
+            ),
+            (
+                "heartbeats keep a long job alive past the idle timeout",
+                vec![
+                    (0, job(JobState::Queued, None, None)),
+                    (10, job(JobState::Running, None, None)),
+                    (25, job(JobState::Running, None, None)),
+                    (25, job(JobState::Running, None, None)),
+                    (25, job(JobState::Done, Some("a long text"), None)),
+                ],
+                StreamEnd::KeepOpen,
+                Ok("a long text"),
+            ),
+            (
+                "no speech",
+                vec![(0, job(JobState::Done, Some(""), Some("No speech detected")))],
+                StreamEnd::Close,
+                Ok(""),
+            ),
+            (
+                "failed job carries the daemon error",
+                vec![
+                    (0, job(JobState::Running, None, None)),
+                    (
+                        1,
+                        job(JobState::Failed, None, Some("Input is MP3, not WAV.")),
+                    ),
+                ],
+                StreamEnd::Close,
+                Err("Transcription error: Input is MP3, not WAV.".to_string()),
+            ),
+            (
+                "canceled job",
+                vec![(0, job(JobState::Canceled, None, Some("Job canceled")))],
+                StreamEnd::Close,
+                Err("Transcription error: Job canceled".to_string()),
+            ),
+            (
+                "terminal job without details",
+                vec![(0, job(JobState::Expired, None, None))],
+                StreamEnd::Close,
+                Err(format!(
+                    "Transcription error: Job ended as Expired without details. {CHECK_DAEMON_HINT}"
+                )),
+            ),
+            (
+                "submission rejected",
+                vec![(
+                    0,
+                    Response::Error {
+                        message: "Daemon is busy".to_string(),
+                    },
+                )],
+                StreamEnd::Close,
+                Err("Transcription error: Daemon is busy".to_string()),
+            ),
+            (
+                "unexpected reply",
+                vec![(
+                    0,
+                    Response::Ok {
+                        message: "Following".to_string(),
+                    },
+                )],
+                StreamEnd::Close,
+                Err(
+                    "IPC protocol error: Unexpected reply to a file transcription request: \
+                     Ok { message: \"Following\" }. \
+                     Make sure the daemon runs the same voicsh version as this client."
+                        .to_string(),
+                ),
+            ),
+            (
+                "daemon never replies",
+                vec![],
+                StreamEnd::KeepOpen,
+                Err(hung_daemon_message(5)),
+            ),
+            (
+                "daemon goes silent after accepting the job",
+                vec![(0, job(JobState::Running, None, None))],
+                StreamEnd::KeepOpen,
+                Err(hung_daemon_message(30)),
+            ),
+            (
+                "daemon closes the stream early",
+                vec![(0, job(JobState::Running, None, None))],
+                StreamEnd::Close,
+                Err(format!(
+                    "IPC connection failed: Daemon closed the connection before the \
+                     transcription finished. {CHECK_DAEMON_HINT}"
+                )),
+            ),
+        ];
+
+        for (case, replies, end, expected) in cases {
+            let temp_dir = TempDir::new().unwrap();
+            let socket_path = temp_dir.path().join("daemon.sock");
+            let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+            let server = tokio::spawn(serve_script(listener, replies, end));
+
+            let outcome = transcribe_file(&socket_path, "/audio/long.wav")
+                .await
+                .map_err(|e| e.to_string());
+
+            assert_eq!(outcome, expected.map(str::to_string), "{case}");
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn transcribe_file_reports_a_missing_daemon() {
+        let temp_dir = TempDir::new().unwrap();
+        let socket_path = temp_dir.path().join("missing.sock");
+
+        let error = transcribe_file(&socket_path, "/audio/long.wav")
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "IPC connection failed: Failed to connect to daemon: No such file or directory \
+             (os error 2). Is the daemon running? Start it with: voicsh daemon \
+             (or: systemctl --user start voicsh.service)"
+        );
     }
 }

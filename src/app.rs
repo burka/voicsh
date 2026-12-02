@@ -18,7 +18,7 @@ use crate::models::download::{
 use crate::pipeline::adaptive_chunker::AdaptiveChunkerConfig;
 use crate::pipeline::orchestrator::{Pipeline, PipelineConfig};
 use crate::pipeline::post_processor::build_post_processors;
-use crate::pipeline::sink::{CollectorSink, InjectorSink, StdoutSink};
+use crate::pipeline::sink::{CollectorSink, InjectorSink, StdoutSink, TextSink};
 use crate::stt::fan_out::FanOutTranscriber;
 use crate::stt::loader::{TranscriberSettings, open_transcriber};
 use crate::stt::transcriber::Transcriber;
@@ -26,6 +26,7 @@ use crate::sys::suppress_audio_warnings;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
+use std::time::Duration;
 
 #[cfg(feature = "portal")]
 use crate::inject::portal::PortalSession;
@@ -136,13 +137,39 @@ pub async fn run_pipe_command(
         ..Default::default()
     };
 
-    let sink = StdoutSink;
-    let pipeline = Pipeline::new(pipeline_config);
-    let handle = pipeline.start(audio_source, transcriber, Box::new(sink))?;
-
-    // Stop the pipeline (triggers channel cascade shutdown)
-    handle.stop();
+    tokio::task::spawn_blocking(move || {
+        transcribe_to_completion(
+            pipeline_config,
+            audio_source,
+            transcriber,
+            Box::new(StdoutSink),
+        )
+    })
+    .await
+    .map_err(|e| VoicshError::Transcription {
+        message: format!(
+            "Pipe transcription stopped unexpectedly: {e}. Re-run with -v for details."
+        ),
+    })??;
     Ok(())
+}
+
+/// Runs a pipeline over a finite source until every chunk reached the sink.
+///
+/// Returns the sink's accumulated result. There is no deadline: a slow model
+/// may take longer than the audio itself, and the pipeline ends on its own
+/// once the source is drained.
+fn transcribe_to_completion(
+    pipeline_config: PipelineConfig,
+    audio_source: Box<dyn AudioSource>,
+    transcriber: Arc<dyn Transcriber>,
+    sink: Box<dyn TextSink>,
+) -> Result<Option<String>> {
+    let mut handle = Pipeline::new(pipeline_config).start(audio_source, transcriber, sink)?;
+    let result = handle.wait_for_result(Duration::MAX);
+    // The result was already taken, so stop() only joins the finished threads.
+    handle.stop();
+    Ok(result)
 }
 
 /// CLI overrides for the record command.
@@ -464,7 +491,6 @@ async fn run_single_session(
         }
         // Use the same sink factory to get portal-aware injection
         let mut injector_sink = make_sink(config);
-        use crate::pipeline::sink::TextSink;
         injector_sink.handle(&text)?;
         if !quiet && verbosity >= 2 {
             eprintln!("  [injected]");
@@ -993,5 +1019,34 @@ mod tests {
         assert_eq!(cfg.initial_gap_ms, defaults.initial_gap_ms);
         assert_eq!(cfg.min_gap_ms, defaults.min_gap_ms);
         assert_eq!(cfg.sample_rate, defaults.sample_rate);
+    }
+
+    // ── Pipe mode ────────────────────────────────────────────────────────
+
+    #[test]
+    fn transcribe_to_completion_delivers_the_whole_file_to_the_sink() {
+        // Regression: pipe mode stopped the pipeline right after starting it,
+        // so the sink never saw a transcription and nothing was printed.
+        let fixture = std::fs::File::open(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/quick_brown_fox.wav"
+        ))
+        .unwrap();
+        let audio_source = Box::new(WavAudioSource::from_reader(Box::new(fixture)).unwrap());
+        let transcriber = Arc::new(crate::stt::transcriber::MockTranscriber::new("mock"));
+        let pipeline_config = PipelineConfig {
+            quiet: true,
+            ..Default::default()
+        };
+
+        let result = transcribe_to_completion(
+            pipeline_config,
+            audio_source,
+            transcriber,
+            Box::new(CollectorSink::new()),
+        )
+        .unwrap();
+
+        assert_eq!(result.as_deref(), Some("mock transcription"));
     }
 }

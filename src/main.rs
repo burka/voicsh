@@ -102,13 +102,7 @@ async fn main() -> Result<()> {
             handle_follow(socket).await?;
         }
         Some(voicsh::cli::Commands::TranscribeFile { path, socket }) => {
-            handle_ipc_command(
-                socket,
-                Command::TranscribeFile {
-                    path: path.to_string_lossy().into_owned(),
-                },
-            )
-            .await?;
+            handle_transcribe_file(&path, socket).await;
         }
         Some(voicsh::cli::Commands::InstallService) => {
             voicsh::systemd::install_and_activate()?;
@@ -684,6 +678,36 @@ async fn handle_ipc_command(socket: Option<std::path::PathBuf>, command: Command
     }
 
     Ok(())
+}
+
+/// Transcribe a WAV file through the daemon: length on stderr up front, text on stdout.
+///
+/// Exits with status 1 and a next step when the file or the daemon is unusable.
+async fn handle_transcribe_file(path: &std::path::Path, socket: Option<std::path::PathBuf>) {
+    let socket_path = socket.unwrap_or_else(IpcServer::default_socket_path);
+    let outcome: voicsh::error::Result<String> = async {
+        // Rejects non-WAV input locally, before the daemon is involved.
+        let duration = voicsh::audio::wav::probe_wav_duration(path)?;
+        // The daemon resolves relative paths against its own working directory.
+        let absolute_path = std::path::absolute(path)?;
+        let whole_seconds = std::time::Duration::from_secs(duration.as_secs_f64().round() as u64);
+        eprintln!(
+            "Transcribing {} ({})...",
+            path.display(),
+            humantime::format_duration(whole_seconds)
+        );
+        voicsh::ipc::client::transcribe_file(&socket_path, &absolute_path.to_string_lossy()).await
+    }
+    .await;
+
+    match outcome {
+        Ok(text) if text.trim().is_empty() => eprintln!("No speech detected"),
+        Ok(text) => println!("{text}"),
+        Err(e) => {
+            eprintln!("{}", format!("Error: {e}").red());
+            std::process::exit(1);
+        }
+    }
 }
 
 /// Follow daemon events and render live output.

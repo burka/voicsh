@@ -118,6 +118,12 @@ impl JobState {
     }
 }
 
+/// How often a job stream re-sends the current snapshot while the job is unfinished.
+///
+/// Subscribers treat a silent stream (no update for a few intervals) as a hung
+/// daemon instead of waiting forever, however long the transcription takes.
+pub const JOB_HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Public snapshot of a transcription job.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JobInfo {
@@ -171,7 +177,8 @@ pub enum Response {
     },
     /// Retained transcription jobs.
     JobList { jobs: Vec<JobInfo> },
-    /// Streamed transcription job update.
+    /// Streamed transcription job update, re-sent every [`JOB_HEARTBEAT_INTERVAL`]
+    /// until the job reaches a terminal state.
     JobUpdate { job: JobInfo },
     /// Current daemon status
     Status {

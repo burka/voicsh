@@ -1,12 +1,168 @@
-//! WAV file audio source for pipe mode.
+//! WAV file audio source for pipe mode and `transcribe-file`.
 
 use crate::audio::recorder::AudioSource;
 use crate::defaults::SAMPLE_RATE;
 use crate::error::{Result, VoicshError};
-use std::io::Read;
+use std::io::{Cursor, Read};
+use std::path::Path;
+use std::time::Duration;
+
+/// The audio input voicsh accepts (pipe mode and `transcribe-file`).
+pub const SUPPORTED_INPUT: &str = "voicsh reads WAV only: 8/16/24/32-bit integer or 32-bit float PCM, any sample rate and channel count.";
+
+/// How to turn any other audio or video file into a WAV voicsh reads.
+pub const CONVERT_TO_WAV_HINT: &str =
+    "Convert other formats with: ffmpeg -i INPUT -vn -ac 1 -ar 16000 OUTPUT.wav";
+
+/// Bytes needed to recognise every signature in [`NON_WAV_SIGNATURES`].
+const SNIFF_LEN: usize = 12;
+
+/// Magic bytes of common non-WAV containers: (offset, signature, format name).
+const NON_WAV_SIGNATURES: &[(usize, &[u8], &str)] = &[
+    (0, b"ID3", "MP3"),
+    (0, b"fLaC", "FLAC"),
+    (0, b"OggS", "Ogg (Vorbis/Opus)"),
+    (4, b"ftyp", "MP4/M4A"),
+    (0, &[0x1A, 0x45, 0xDF, 0xA3], "Matroska/WebM"),
+    (
+        0,
+        &[0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11],
+        "ASF (WMA/WMV)",
+    ),
+    (0, b"#!AMR", "AMR"),
+    (0, b"RF64", "RF64"),
+    (8, b"AVI ", "AVI"),
+    (8, b"AIFF", "AIFF"),
+    (8, b"AIFC", "AIFF"),
+];
+
+/// Names the container format of `header` when it is recognisably not WAV.
+///
+/// Returns `None` for RIFF/WAVE and for anything unrecognised; the WAV parser
+/// reports those.
+fn detect_non_wav_format(header: &[u8]) -> Option<&'static str> {
+    if header.starts_with(b"RIFF") && header.get(8..12) == Some(b"WAVE".as_slice()) {
+        return None;
+    }
+    let signature = NON_WAV_SIGNATURES
+        .iter()
+        .find(|(offset, magic, _)| header.get(*offset..offset + magic.len()) == Some(*magic));
+    if let Some((_, _, name)) = signature {
+        return Some(name);
+    }
+    match header {
+        // MPEG audio frame sync (11 set bits); layer bits 00 mark AAC in ADTS.
+        [0xFF, second, ..] if second & 0xE0 == 0xE0 => Some(if second & 0x06 == 0 {
+            "AAC (ADTS)"
+        } else {
+            "MP3"
+        }),
+        _ => None,
+    }
+}
+
+/// Error for input voicsh cannot decode, naming what it reads and the fix.
+fn unsupported_input(problem: &str) -> VoicshError {
+    // hound's own messages sometimes end in a period; avoid "..".
+    let problem = problem.trim_end_matches('.');
+    VoicshError::AudioCapture {
+        message: format!("{problem}. {SUPPORTED_INPUT} {CONVERT_TO_WAV_HINT}"),
+    }
+}
+
+type SniffedWavReader<R> = hound::WavReader<std::io::Chain<Cursor<Vec<u8>>, R>>;
+
+/// Opens a WAV stream, rejecting other formats by their magic bytes first.
+fn open_wav<R: Read>(mut reader: R) -> Result<SniffedWavReader<R>> {
+    let mut header = Vec::with_capacity(SNIFF_LEN);
+    (&mut reader)
+        .take(SNIFF_LEN as u64)
+        .read_to_end(&mut header)
+        .map_err(|e| VoicshError::AudioCapture {
+            message: format!("Failed to read audio input: {e}"),
+        })?;
+    if let Some(format) = detect_non_wav_format(&header) {
+        return Err(unsupported_input(&format!("Input is {format}, not WAV")));
+    }
+    let wav_reader = hound::WavReader::new(Cursor::new(header).chain(reader))
+        .map_err(|e| unsupported_input(&format!("Failed to parse WAV file: {e}")))?;
+    if wav_reader.spec().sample_rate == 0 {
+        return Err(unsupported_input(
+            "Failed to parse WAV file: sample rate is 0",
+        ));
+    }
+    Ok(wav_reader)
+}
+
+/// Reads all samples as 16-bit, whatever the stored width or format.
+fn decode_to_i16<R: Read>(wav_reader: hound::WavReader<R>) -> Result<Vec<i16>> {
+    let spec = wav_reader.spec();
+    let decoded: hound::Result<Vec<i16>> = match spec.sample_format {
+        hound::SampleFormat::Int => wav_reader
+            .into_samples::<i32>()
+            .map(|sample| sample.map(|value| int_to_i16(value, spec.bits_per_sample)))
+            .collect(),
+        hound::SampleFormat::Float => wav_reader
+            .into_samples::<f32>()
+            .map(|sample| sample.map(float_to_i16))
+            .collect(),
+    };
+    decoded.map_err(|e| {
+        unsupported_input(&format!(
+            "Failed to read WAV samples (the file may be truncated): {e}"
+        ))
+    })
+}
+
+/// Rescales a signed integer sample `bits` wide (8 to 32) to 16 bits.
+fn int_to_i16(value: i32, bits: u16) -> i16 {
+    if bits <= 16 {
+        (value << (16 - bits)) as i16
+    } else {
+        (value >> (bits - 16)) as i16
+    }
+}
+
+/// Scales a float sample in [-1.0, 1.0] to 16 bits; `as` saturates and maps NaN to 0.
+fn float_to_i16(value: f32) -> i16 {
+    (value * 32768.0).round() as i16
+}
+
+/// Averages each interleaved frame of `channels` samples into one mono sample.
+fn downmix_to_mono(interleaved: Vec<i16>, channels: u16) -> Vec<i16> {
+    if channels <= 1 {
+        return interleaved;
+    }
+    let divisor = i32::from(channels);
+    interleaved
+        .chunks_exact(usize::from(channels))
+        .map(|frame| {
+            let sum: i32 = frame.iter().map(|&sample| i32::from(sample)).sum();
+            (sum / divisor) as i16
+        })
+        .collect()
+}
+
+/// Reads only the header of the WAV file at `path` and returns its duration.
+///
+/// Fails with the same friendly error as decoding when the file is not a WAV
+/// voicsh reads, so callers can reject it before doing any work.
+pub fn probe_wav_duration(path: &Path) -> Result<Duration> {
+    let file = std::fs::File::open(path).map_err(|e| VoicshError::AudioCapture {
+        message: format!(
+            "Cannot open {}: {e}. Check the path and its permissions.",
+            path.display()
+        ),
+    })?;
+    let wav_reader = open_wav(std::io::BufReader::new(file))?;
+    let frames = f64::from(wav_reader.duration());
+    Ok(Duration::from_secs_f64(
+        frames / f64::from(wav_reader.spec().sample_rate),
+    ))
+}
 
 /// Audio source that reads from WAV file data.
-/// Supports arbitrary sample rates and channels, resampling to 16kHz mono.
+/// Decodes every [`SUPPORTED_INPUT`] format to 16 kHz mono.
 pub struct WavAudioSource {
     samples: Vec<i16>,
     position: usize,
@@ -16,53 +172,20 @@ pub struct WavAudioSource {
 impl WavAudioSource {
     /// Create from any reader (for testing/flexibility).
     pub fn from_reader(reader: Box<dyn Read + Send>) -> Result<Self> {
-        let mut wav_reader =
-            hound::WavReader::new(reader).map_err(|e| VoicshError::AudioCapture {
-                message: format!("Failed to parse WAV file: {}", e),
-            })?;
-
+        let wav_reader = open_wav(reader)?;
         let spec = wav_reader.spec();
-        let source_rate = spec.sample_rate;
-        let source_channels = spec.channels;
-
-        // Read all samples from the WAV file
-        let raw_samples: Vec<i16> = wav_reader
-            .samples::<i16>()
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|e| VoicshError::AudioCapture {
-                message: format!("Failed to read WAV samples: {}", e),
-            })?;
-
-        // Convert to mono if stereo
-        let mono_samples = if source_channels == 2 {
-            raw_samples
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|chunk| {
-                    let left = chunk[0] as i32;
-                    let right = chunk[1] as i32;
-                    ((left + right) / 2) as i16
-                })
-                .collect()
-        } else {
-            raw_samples
-        };
-
-        // Resample to 16kHz if needed
-        let samples = if source_rate != SAMPLE_RATE {
-            resample(&mono_samples, source_rate, SAMPLE_RATE)
-        } else {
+        let mono_samples = downmix_to_mono(decode_to_i16(wav_reader)?, spec.channels);
+        let samples = if spec.sample_rate == SAMPLE_RATE {
             mono_samples
+        } else {
+            resample(&mono_samples, spec.sample_rate, SAMPLE_RATE)
         };
-
-        // 100ms chunks at 16kHz
-        let chunk_size = 1600;
 
         Ok(Self {
             samples,
             position: 0,
-            chunk_size,
+            // 100ms chunks at 16kHz
+            chunk_size: 1600,
         })
     }
 
@@ -73,8 +196,6 @@ impl WavAudioSource {
 
     /// Create from stdin.
     pub fn from_stdin() -> Result<Self> {
-        use std::io::Cursor;
-
         // Read all data from stdin into memory first (StdinLock is not Send)
         let mut buffer = Vec::new();
         std::io::stdin()
@@ -269,30 +390,6 @@ mod tests {
     }
 
     #[test]
-    fn invalid_wav_data_returns_error() {
-        let invalid_data = vec![0u8, 1, 2, 3, 4, 5]; // Not a valid WAV file
-
-        let result = WavAudioSource::from_reader(Box::new(Cursor::new(invalid_data)));
-
-        assert!(result.is_err());
-        match result {
-            Err(VoicshError::AudioCapture { message }) => {
-                assert!(message.contains("Failed to parse WAV file"));
-            }
-            _ => panic!("Expected AudioCapture error"),
-        }
-    }
-
-    #[test]
-    fn empty_wav_data_returns_error() {
-        let empty_data = Vec::new();
-
-        let result = WavAudioSource::from_reader(Box::new(Cursor::new(empty_data)));
-
-        assert!(result.is_err());
-    }
-
-    #[test]
     fn resample_identity_same_rate() {
         let samples = vec![100i16, 200, 300, 400, 500];
         let resampled = resample(&samples, 16000, 16000);
@@ -383,136 +480,319 @@ mod tests {
         assert_eq!(source.chunk_size, 1600);
     }
 
-    // Malformed input tests
-    #[test]
-    fn test_malformed_wav_missing_riff_header() {
-        // WAV file without "RIFF" magic bytes
-        let bad_data = b"XXXX\x00\x00\x00\x00WAVEfmt ";
-        let result = WavAudioSource::from_reader(Box::new(Cursor::new(bad_data.to_vec())));
+    /// PCM payload for [`make_pcm_wav`]: integer samples with their bit width, or 32-bit float.
+    enum Pcm {
+        Int(u16, Vec<i32>),
+        Float(Vec<f32>),
+    }
 
-        assert!(result.is_err(), "Should reject WAV without RIFF header");
+    fn make_pcm_wav(sample_rate: u32, channels: u16, pcm: &Pcm) -> Vec<u8> {
+        let (bits_per_sample, sample_format) = match pcm {
+            Pcm::Int(bits, _) => (*bits, hound::SampleFormat::Int),
+            Pcm::Float(_) => (32, hound::SampleFormat::Float),
+        };
+        let spec = hound::WavSpec {
+            channels,
+            sample_rate,
+            bits_per_sample,
+            sample_format,
+        };
+        let mut cursor = Cursor::new(Vec::new());
+        let mut writer = hound::WavWriter::new(&mut cursor, spec).unwrap();
+        match pcm {
+            Pcm::Int(_, samples) => samples
+                .iter()
+                .for_each(|&s| writer.write_sample(s).unwrap()),
+            Pcm::Float(samples) => samples
+                .iter()
+                .for_each(|&s| writer.write_sample(s).unwrap()),
+        }
+        writer.finalize().unwrap();
+        cursor.into_inner()
+    }
+
+    fn capture_error_message(result: Result<WavAudioSource>) -> String {
         match result {
-            Err(VoicshError::AudioCapture { message }) => {
-                assert!(
-                    message.contains("Failed to parse WAV"),
-                    "Error should mention WAV parsing: {}",
-                    message
-                );
-            }
-            _ => panic!("Expected AudioCapture error"),
+            Err(VoicshError::AudioCapture { message }) => message,
+            Err(other) => panic!("expected AudioCapture error, got {other:?}"),
+            Ok(source) => panic!("expected an error, decoded {:?}", source.samples),
         }
     }
 
     #[test]
-    fn test_malformed_wav_truncated_header() {
-        // Truncated WAV header (only first 8 bytes)
-        let truncated = b"RIFF\x00\x00";
-        let result = WavAudioSource::from_reader(Box::new(Cursor::new(truncated.to_vec())));
+    fn from_reader_decodes_every_supported_format_to_16bit_mono() {
+        // (case, channels, stored samples, expected 16 kHz mono i16)
+        let cases: Vec<(&str, u16, Pcm, Vec<i16>)> = vec![
+            (
+                "int8 shifts up by 8 bits",
+                1,
+                Pcm::Int(8, vec![-128, 0, 127, 64]),
+                vec![-32768, 0, 32512, 16384],
+            ),
+            (
+                "int16 passes through",
+                1,
+                Pcm::Int(16, vec![-32768, 0, 32767, 1234]),
+                vec![-32768, 0, 32767, 1234],
+            ),
+            (
+                "int24 drops the low byte",
+                1,
+                Pcm::Int(24, vec![-8_388_608, 0, 8_388_607, 1234 * 256 + 255]),
+                vec![-32768, 0, 32767, 1234],
+            ),
+            (
+                "int32 drops the low 16 bits",
+                1,
+                Pcm::Int(32, vec![i32::MIN, 0, i32::MAX, (1234 << 16) + 65535]),
+                vec![-32768, 0, 32767, 1234],
+            ),
+            (
+                "float32 scales, rounds, saturates and maps NaN to 0",
+                1,
+                Pcm::Float(vec![-1.0, 0.0, 0.5, -0.25, 1.0, 2.0, -2.0, f32::NAN]),
+                vec![-32768, 0, 16384, -8192, 32767, 32767, -32768, 0],
+            ),
+            (
+                "int16 stereo averages each frame",
+                2,
+                Pcm::Int(16, vec![100, 200, -100, 100, -32768, -32768]),
+                vec![150, 0, -32768],
+            ),
+            (
+                "int16 three channels truncates toward zero",
+                3,
+                Pcm::Int(16, vec![1, 2, 3, 1, 1, 0, -1, -1, 0]),
+                vec![2, 0, 0],
+            ),
+            (
+                "int8 six channels averages after scaling",
+                6,
+                Pcm::Int(8, vec![1, 2, 3, 4, 5, 9]),
+                vec![1024],
+            ),
+            (
+                "int24 six channels",
+                6,
+                Pcm::Int(24, vec![600 * 256; 6]),
+                vec![600],
+            ),
+            (
+                "float32 stereo",
+                2,
+                Pcm::Float(vec![0.5, -0.5, 0.25, 0.25]),
+                vec![0, 8192],
+            ),
+        ];
 
-        assert!(result.is_err(), "Should reject truncated WAV header");
-    }
-
-    #[test]
-    fn test_malformed_wav_wrong_format() {
-        // RIFF file but not WAVE format
-        let wrong_format = b"RIFF\x24\x00\x00\x00XXXX\x00\x00\x00\x00";
-        let result = WavAudioSource::from_reader(Box::new(Cursor::new(wrong_format.to_vec())));
-
-        assert!(result.is_err(), "Should reject non-WAVE RIFF files");
-    }
-
-    #[test]
-    fn test_malformed_wav_missing_fmt_chunk() {
-        // RIFF/WAVE but missing fmt chunk
-        let no_fmt = b"RIFF\x24\x00\x00\x00WAVEdata\x10\x00\x00\x00\x00\x00\x00\x00";
-        let result = WavAudioSource::from_reader(Box::new(Cursor::new(no_fmt.to_vec())));
-
-        assert!(result.is_err(), "Should reject WAV without fmt chunk");
-    }
-
-    #[test]
-    fn test_malformed_wav_invalid_channel_count() {
-        // Create WAV with 0 channels (invalid)
-        let mut wav_data = make_wav_data(16000, 1, &vec![0i16; 10]);
-
-        // Find and corrupt the channel count (should be at offset 22)
-        // WAV format: RIFF(4) + size(4) + WAVE(4) + fmt(4) + chunksize(4) + format(2) + channels(2)
-        // Offset 22 is where channels field starts
-        if wav_data.len() > 23 {
-            wav_data[22] = 0; // Set channels to 0
-            wav_data[23] = 0;
-
-            let result = WavAudioSource::from_reader(Box::new(Cursor::new(wav_data)));
-            // The hound WAV library accepts 0-channel WAV without error at parse time;
-            // the result must be either Ok (library tolerates it) or Err (library rejects it),
-            // and either outcome is valid. We assert this is one of the two to document intent.
-            assert!(result.is_ok() || result.is_err());
+        for (case, channels, pcm, expected) in cases {
+            let wav_data = make_pcm_wav(16000, channels, &pcm);
+            let source = WavAudioSource::from_reader(Box::new(Cursor::new(wav_data)))
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(source.samples, expected, "{case}");
         }
     }
 
     #[test]
-    fn test_malformed_wav_corrupted_data_chunk() {
-        let mut wav_data = make_wav_data(16000, 1, &vec![100i16; 100]);
+    fn from_reader_downmixes_before_resampling() {
+        // 32 kHz stereo frames (1000, 3000) average to 2000 and halve in count.
+        let interleaved: Vec<i32> = [1000, 3000].repeat(8);
+        let wav_data = make_pcm_wav(32000, 2, &Pcm::Int(16, interleaved));
 
-        // Corrupt the data chunk size to be larger than actual data
-        // This should cause issues when trying to read
-        if wav_data.len() > 50 {
-            // Find "data" chunk and corrupt its size field
-            for i in 0..wav_data.len() - 4 {
-                if &wav_data[i..i + 4] == b"data" {
-                    // Corrupt size to be very large
-                    wav_data[i + 4] = 0xFF;
-                    wav_data[i + 5] = 0xFF;
-                    wav_data[i + 6] = 0xFF;
-                    wav_data[i + 7] = 0x7F; // Max i32
-                    break;
-                }
-            }
+        let source = WavAudioSource::from_reader(Box::new(Cursor::new(wav_data))).unwrap();
 
-            let result = WavAudioSource::from_reader(Box::new(Cursor::new(wav_data)));
-            // Should either fail to parse or handle gracefully
-            if let Ok(mut source) = result {
-                // Try to read - should handle gracefully
-                let read_result = source.read_samples();
-                // Just verify it doesn't panic; might succeed or fail gracefully
-                let _ = read_result;
-            }
+        assert_eq!(source.samples, vec![2000i16; 4]);
+    }
+
+    #[test]
+    fn detect_non_wav_format_names_common_containers() {
+        let cases: &[(&str, &[u8], Option<&str>)] = &[
+            ("wav", b"RIFF\x24\x00\x00\x00WAVEfmt ", None),
+            (
+                "mp3 with ID3 tag",
+                b"ID3\x04\x00\x00\x00\x00\x00\x00",
+                Some("MP3"),
+            ),
+            ("mp3 frame sync", &[0xFF, 0xFB, 0x90, 0x64], Some("MP3")),
+            ("aac adts", &[0xFF, 0xF1, 0x50, 0x80], Some("AAC (ADTS)")),
+            ("flac", b"fLaC\x00\x00\x00\x22", Some("FLAC")),
+            ("ogg", b"OggS\x00\x02\x00\x00", Some("Ogg (Vorbis/Opus)")),
+            ("m4a", b"\x00\x00\x00\x20ftypM4A ", Some("MP4/M4A")),
+            (
+                "mkv/webm",
+                &[0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42],
+                Some("Matroska/WebM"),
+            ),
+            (
+                "wma",
+                &[0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9],
+                Some("ASF (WMA/WMV)"),
+            ),
+            ("amr", b"#!AMR\n", Some("AMR")),
+            ("rf64", b"RF64\xFF\xFF\xFF\xFFWAVE", Some("RF64")),
+            ("avi", b"RIFF\x00\x10\x00\x00AVI LIST", Some("AVI")),
+            ("aiff", b"FORM\x00\x10\x00\x00AIFF", Some("AIFF")),
+            ("aifc", b"FORM\x00\x10\x00\x00AIFC", Some("AIFF")),
+            ("empty", b"", None),
+            ("shorter than any signature", b"RI", None),
+            ("lone 0xFF", &[0xFF], None),
+            ("0xFF without frame sync", &[0xFF, 0x00, 0x00], None),
+            ("unknown bytes", &[0u8; 12], None),
+        ];
+
+        for (case, header, expected) in cases {
+            assert_eq!(detect_non_wav_format(header), *expected, "{case}");
         }
     }
 
     #[test]
-    fn test_malformed_wav_all_zeros() {
-        // File is all zeros (clearly not a valid WAV)
-        let zeros = vec![0u8; 1000];
-        let result = WavAudioSource::from_reader(Box::new(Cursor::new(zeros)));
+    fn from_reader_names_detected_format_and_conversion() {
+        let mp3 = b"ID3\x04\x00\x00\x00\x00\x00\x00\x00\x00rest of the file".to_vec();
 
-        assert!(result.is_err(), "Should reject all-zero data");
+        let message =
+            capture_error_message(WavAudioSource::from_reader(Box::new(Cursor::new(mp3))));
+
+        assert_eq!(
+            message,
+            format!("Input is MP3, not WAV. {SUPPORTED_INPUT} {CONVERT_TO_WAV_HINT}")
+        );
     }
 
     #[test]
-    fn test_malformed_wav_random_garbage() {
-        // Random garbage data (deterministic for reproducibility)
-        let mut garbage = Vec::new();
-        for i in 0..500 {
-            garbage.push(((i * 17 + 42) % 256) as u8); // Pseudo-random but deterministic
+    fn from_reader_rejects_malformed_wav_with_conversion_hint() {
+        let mut zero_channels = make_wav_data(16000, 1, &[0i16; 10]);
+        // fmt chunk: RIFF(4) size(4) WAVE(4) "fmt "(4) len(4) tag(2) -> channels at 22
+        zero_channels[22..24].copy_from_slice(&[0, 0]);
+
+        let mut zero_rate = make_wav_data(16000, 1, &[0i16; 10]);
+        // sample rate at 24, byte rate at 28 (kept consistent so only the rate is wrong)
+        zero_rate[24..32].copy_from_slice(&[0; 8]);
+
+        let mut oversized_data = make_wav_data(16000, 1, &[100i16; 100]);
+        let data_at = oversized_data
+            .windows(4)
+            .position(|window| window == b"data")
+            .unwrap();
+        oversized_data[data_at + 4..data_at + 8].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0x7F]);
+
+        let garbage: Vec<u8> = (0..500).map(|i| ((i * 17 + 42) % 256) as u8).collect();
+
+        let cases: Vec<(&str, Vec<u8>, &str)> = vec![
+            ("empty", Vec::new(), "Failed to read enough bytes"),
+            (
+                "truncated RIFF header",
+                b"RIFF\x00\x00".to_vec(),
+                "Failed to read enough bytes",
+            ),
+            (
+                "short garbage",
+                vec![0, 1, 2, 3, 4, 5],
+                "Ill-formed WAVE file: no RIFF tag found",
+            ),
+            (
+                "all zeros",
+                vec![0; 1000],
+                "Ill-formed WAVE file: no RIFF tag found",
+            ),
+            (
+                "pseudo-random garbage",
+                garbage,
+                "Ill-formed WAVE file: no RIFF tag found",
+            ),
+            (
+                "missing RIFF tag",
+                b"XXXX\x00\x00\x00\x00WAVEfmt ".to_vec(),
+                "Ill-formed WAVE file: no RIFF tag found",
+            ),
+            (
+                "RIFF but not WAVE",
+                b"RIFF\x24\x00\x00\x00XXXX\x00\x00\x00\x00".to_vec(),
+                "Ill-formed WAVE file: no WAVE tag found",
+            ),
+            (
+                "data before fmt",
+                b"RIFF\x24\x00\x00\x00WAVEdata\x10\x00\x00\x00\x00\x00\x00\x00".to_vec(),
+                "Ill-formed WAVE file: missing fmt chunk",
+            ),
+            (
+                "zero channels",
+                zero_channels,
+                "Ill-formed WAVE file: file contains zero channels",
+            ),
+            ("zero sample rate", zero_rate, "sample rate is 0"),
+            (
+                "data length not a multiple of the sample size",
+                oversized_data,
+                "Ill-formed WAVE file: data chunk length is not a multiple of sample size",
+            ),
+        ];
+
+        for (case, data, detail) in cases {
+            let message =
+                capture_error_message(WavAudioSource::from_reader(Box::new(Cursor::new(data))));
+            assert_eq!(
+                message,
+                format!(
+                    "Failed to parse WAV file: {detail}. {SUPPORTED_INPUT} {CONVERT_TO_WAV_HINT}"
+                ),
+                "{case}"
+            );
         }
-
-        let result = WavAudioSource::from_reader(Box::new(Cursor::new(garbage)));
-
-        assert!(result.is_err(), "Should reject random garbage as WAV");
     }
 
     #[test]
-    fn test_malformed_wav_partial_samples() {
-        let mut wav_data = make_wav_data(16000, 1, &vec![100i16; 10]);
+    fn from_reader_reports_truncated_sample_data() {
+        let mut wav_data = make_wav_data(16000, 1, &[100i16; 10]);
+        wav_data.truncate(wav_data.len() - 1);
 
-        // Truncate the data section to have partial sample (odd number of bytes)
-        if wav_data.len() > 20 {
-            wav_data.truncate(wav_data.len() - 1); // Remove last byte, creating partial sample
+        let message =
+            capture_error_message(WavAudioSource::from_reader(Box::new(Cursor::new(wav_data))));
 
-            let result = WavAudioSource::from_reader(Box::new(Cursor::new(wav_data)));
-            // Should handle gracefully - either reject or read what's available
-            let _ = result;
-        }
+        assert_eq!(
+            message,
+            format!(
+                "Failed to read WAV samples (the file may be truncated): Failed to read enough bytes. \
+                 {SUPPORTED_INPUT} {CONVERT_TO_WAV_HINT}"
+            )
+        );
+    }
+
+    #[test]
+    fn probe_wav_duration_reads_header_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("half_second.wav");
+        // 24000 stereo frames at 48 kHz = 0.5 s
+        std::fs::write(&path, make_pcm_wav(48000, 2, &Pcm::Int(24, vec![0; 48000]))).unwrap();
+
+        assert_eq!(
+            probe_wav_duration(&path).unwrap(),
+            Duration::from_millis(500)
+        );
+    }
+
+    #[test]
+    fn probe_wav_duration_rejects_non_wav_and_missing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let flac = dir.path().join("speech.flac");
+        std::fs::write(&flac, b"fLaC\x00\x00\x00\x22rest").unwrap();
+        let missing = dir.path().join("missing.wav");
+
+        let flac_error = probe_wav_duration(&flac).unwrap_err();
+        let missing_error = probe_wav_duration(&missing).unwrap_err();
+
+        assert_eq!(
+            flac_error.to_string(),
+            format!(
+                "Audio capture failed: Input is FLAC, not WAV. {SUPPORTED_INPUT} {CONVERT_TO_WAV_HINT}"
+            )
+        );
+        assert_eq!(
+            missing_error.to_string(),
+            format!(
+                "Audio capture failed: Cannot open {}: No such file or directory (os error 2). \
+                 Check the path and its permissions.",
+                missing.display()
+            )
+        );
     }
 }

@@ -150,6 +150,11 @@ pub enum Commands {
     },
 
     /// Transcribe a WAV file via the daemon's loaded model
+    #[command(after_help = format!(
+        "{}\n{}",
+        crate::audio::wav::SUPPORTED_INPUT,
+        crate::audio::wav::CONVERT_TO_WAV_HINT
+    ))]
     TranscribeFile {
         /// WAV file to transcribe
         #[arg(value_name = "FILE")]
