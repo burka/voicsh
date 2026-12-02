@@ -348,14 +348,22 @@ mod tests {
         // Send input - should trigger shutdown when trying to send output
         input_tx.send(1).unwrap();
 
-        // Give station time to detect closed channel
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        // The input stays open, so only the closed output can end the station.
+        // join() runs on its own thread so a station that keeps running fails
+        // the test at the watchdog instead of hanging the suite.
+        let (joined_tx, joined_rx) = bounded(1);
+        thread::spawn(move || {
+            joined_tx
+                .send(runner.join())
+                .expect("test waits for the join");
+        });
+        let joined = joined_rx
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("station kept running after its output channel closed");
 
-        drop(input_tx);
-
-        // Station should shutdown gracefully
-        runner.join().unwrap();
+        assert_eq!(joined, Ok(()));
         assert!(shutdown_flag.load(Ordering::SeqCst));
+        drop(input_tx);
     }
 
     #[test]

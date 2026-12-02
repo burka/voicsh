@@ -242,7 +242,8 @@ impl Pipeline {
         self
     }
 
-    /// Sets a custom clock (for deterministic testing).
+    /// Sets the clock the stations read time from and the audio thread paces
+    /// live-source polling with (a virtual clock makes tests deterministic).
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
         self
@@ -312,6 +313,7 @@ impl Pipeline {
             .with_flush_tx(chunk_tx.clone());
 
         let mut transcriber_station = TranscriberStation::new(transcriber.clone())
+            .with_clock(self.clock.clone())
             .with_verbose(self.config.verbosity >= 2)
             .with_hallucination_filters(self.config.hallucination_filters.clone())
             .with_suspect_phrases(self.config.suspect_phrases.clone())
@@ -409,11 +411,12 @@ impl Pipeline {
         // Spawn audio polling thread
         let audio_running = running.clone();
         let audio_sequence = sequence.clone();
+        let audio_clock = self.clock.clone();
         threads.spawn(move || {
             let pause = read_pause(source_is_finite);
             let pace = || {
                 if let Some(pause) = pause {
-                    thread::sleep(pause);
+                    audio_clock.sleep(pause);
                 }
             };
 
@@ -754,15 +757,123 @@ mod tests {
         }
     }
 
+    /// Virtual clock that records every pause the pipeline asks for.
+    ///
+    /// Sleeps return at once, so pacing is asserted on, never waited for.
+    #[derive(Default)]
+    struct RecordingClock {
+        time: MockClock,
+        pauses: Mutex<Vec<Duration>>,
+    }
+
+    impl RecordingClock {
+        fn pauses(&self) -> Vec<Duration> {
+            self.pauses.lock().expect("pause log lock").clone()
+        }
+    }
+
+    impl Clock for RecordingClock {
+        fn now(&self) -> Instant {
+            self.time.now()
+        }
+
+        fn sleep(&self, duration: Duration) {
+            self.pauses.lock().expect("pause log lock").push(duration);
+            self.time.sleep(duration);
+        }
+    }
+
+    /// Live source that plays `reads` once, then fails every read.
+    ///
+    /// The failures make the audio thread give up on its own, so the number of
+    /// reads — and thus pauses — is exact.
+    struct ScriptedLiveSource {
+        reads: std::collections::VecDeque<Vec<i16>>,
+    }
+
+    impl crate::audio::recorder::AudioSource for ScriptedLiveSource {
+        fn start(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        fn stop(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        fn read_samples(&mut self) -> Result<Vec<i16>> {
+            self.reads
+                .pop_front()
+                .ok_or_else(|| VoicshError::AudioCapture {
+                    message: "script exhausted".to_string(),
+                })
+        }
+    }
+
+    const LIVE_POLL_PAUSE: Duration = Duration::from_millis(16);
+
     #[test]
-    fn finite_source_is_read_as_fast_as_the_pipeline_accepts() {
-        // Pacing is the blocking send in `deliver_frame`, not a sleep.
-        assert_eq!(read_pause(true), None);
+    fn live_source_pauses_sixteen_ms_after_every_read() {
+        // One empty read (device warming up), two frames, then the error
+        // threshold: the tenth consecutive error ends the loop without a pause.
+        let script = vec![vec![], vec![0i16; 160], vec![0i16; 160]];
+        let expected_pauses = script.len() + 9;
+        let audio_source = Box::new(ScriptedLiveSource {
+            reads: script.into(),
+        });
+        let clock = Arc::new(RecordingClock::default());
+        let config = PipelineConfig {
+            quiet: true,
+            ..Default::default()
+        };
+
+        let handle = Pipeline::new(config)
+            .with_clock(clock.clone())
+            .start(
+                audio_source,
+                Arc::new(MockTranscriber::new("test-model")),
+                Box::new(CollectorSink::new()),
+            )
+            .unwrap();
+        assert_eq!(await_result(handle), None, "silence is not transcribed");
+
+        assert_eq!(clock.pauses(), vec![LIVE_POLL_PAUSE; expected_pauses]);
     }
 
     #[test]
-    fn live_source_is_polled_at_about_sixty_hertz() {
-        assert_eq!(read_pause(false), Some(Duration::from_millis(16)));
+    fn finite_source_is_read_without_pausing() {
+        // Pacing is the blocking send in `deliver_frame`, not a sleep.
+        let loud_phase = FramePhase {
+            samples: vec![10000i16; 160],
+            count: 15,
+        };
+        let quiet_phase = FramePhase {
+            samples: vec![0i16; 160],
+            count: 15,
+        };
+        let audio_source =
+            Box::new(MockAudioSource::new().with_frame_sequence(vec![loud_phase, quiet_phase]));
+        let clock = Arc::new(RecordingClock::default());
+        let config = PipelineConfig {
+            vad: VadConfig {
+                speech_threshold: 0.02,
+                silence_duration_ms: 200,
+                min_speech_ms: 50,
+            },
+            quiet: true,
+            ..Default::default()
+        };
+
+        let handle = Pipeline::new(config)
+            .with_clock(clock.clone())
+            .start(
+                audio_source,
+                Arc::new(MockTranscriber::new("test-model").with_response("hello")),
+                Box::new(CollectorSink::new()),
+            )
+            .unwrap();
+        assert_eq!(await_result(handle), Some("hello".to_string()));
+
+        assert_eq!(clock.pauses(), Vec::<Duration>::new());
     }
 
     #[test]
@@ -1088,7 +1199,8 @@ mod tests {
             ..Default::default()
         };
 
-        let pipeline = Pipeline::new(config);
+        let clock = Arc::new(RecordingClock::default());
+        let pipeline = Pipeline::new(config).with_clock(clock.clone());
 
         let audio_source = Box::new(MockAudioSource::new().with_read_failure());
 
@@ -1101,10 +1213,12 @@ mod tests {
         // The audio loop exiting closes the channels, so the result arrives
         // without stop(); a loop that never gave up would trip the watchdog.
         let result = await_result(handle);
-        assert!(
-            result.is_none(),
+        assert_eq!(
+            result, None,
             "Persistent read errors should produce no transcription"
         );
+        // Nine paced retries; the tenth error gives up at once.
+        assert_eq!(clock.pauses(), vec![LIVE_POLL_PAUSE; 9]);
     }
 
     #[test]
