@@ -11,12 +11,13 @@ use crate::pipeline::error::{ErrorReporter, LogReporter};
 use crate::pipeline::latency::SessionContext;
 use crate::pipeline::post_processor::{PostProcessor, PostProcessorStation};
 use crate::pipeline::sink::{SinkStation, TextSink};
-use crate::pipeline::station::StationRunner;
+use crate::pipeline::station::{Station, StationRunner};
 use crate::pipeline::types::AudioFrame;
 use crate::pipeline::{ChunkerStation, TranscriberStation, VadStation};
 use crate::stt::transcriber::Transcriber;
-use crossbeam_channel::{Sender, bounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 use std::collections::HashSet;
+use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
@@ -53,6 +54,8 @@ pub struct PipelineConfig {
     pub allowed_languages: Arc<std::sync::RwLock<Vec<String>>>,
     /// Minimum confidence threshold (live-updatable during recording)
     pub min_confidence: Arc<std::sync::RwLock<f32>>,
+    /// How long `PipelineHandle::stop()` waits for threads to end before detaching them
+    pub shutdown_deadline: Duration,
 }
 
 impl Default for PipelineConfig {
@@ -74,75 +77,124 @@ impl Default for PipelineConfig {
             event_tx: None,
             allowed_languages: Arc::new(std::sync::RwLock::new(Vec::new())),
             min_confidence: Arc::new(std::sync::RwLock::new(0.0)),
+            shutdown_deadline: Duration::from_secs(1),
         }
     }
+}
+
+/// How long `PipelineHandle::stop()` waits for in-flight transcription to reach the sink.
+const RESULT_WAIT: Duration = Duration::from_secs(5);
+
+/// The pipeline's threads, whose joint end is one observable event.
+///
+/// Each thread owns a clone of `alive_tx`, dropped when the thread's body returns
+/// or unwinds, so `all_ended_rx` disconnects exactly when the last one has ended.
+struct PipelineThreads {
+    handles: Vec<JoinHandle<()>>,
+    alive_tx: Sender<Infallible>,
+    all_ended_rx: Receiver<Infallible>,
+}
+
+impl PipelineThreads {
+    fn new() -> Self {
+        let (alive_tx, all_ended_rx) = bounded(0);
+        Self {
+            handles: Vec::new(),
+            alive_tx,
+            all_ended_rx,
+        }
+    }
+
+    fn spawn(&mut self, body: impl FnOnce() + Send + 'static) {
+        let alive = self.alive_tx.clone();
+        self.handles.push(thread::spawn(move || {
+            let _alive = alive;
+            body();
+        }));
+    }
+
+    /// Tracks a station's thread by joining it from a thread of this group.
+    fn join_station<S: Station>(&mut self, runner: StationRunner<S>) {
+        self.spawn(move || {
+            if let Err(msg) = runner.join() {
+                eprintln!("voicsh: {msg}");
+            }
+        });
+    }
+
+    /// Joins the threads, waiting at most `deadline` for all of them to end.
+    ///
+    /// Reports panics (CLAUDE.md: "Cleanup/shutdown errors → eprintln! with context").
+    /// Returns how many threads were still running at the deadline; dropping their
+    /// handles detaches them — they die with the process.
+    fn join(self, deadline: Duration) -> usize {
+        let Self {
+            handles,
+            alive_tx,
+            all_ended_rx,
+        } = self;
+        drop(alive_tx);
+        // Nothing is ever sent: the wait ends on disconnection (all ended) or the deadline.
+        let all_ended = matches!(
+            all_ended_rx.recv_timeout(deadline),
+            Err(RecvTimeoutError::Disconnected)
+        );
+
+        let mut detached = 0;
+        for handle in handles {
+            if all_ended || handle.is_finished() {
+                if let Err(panic_info) = handle.join() {
+                    let msg = panic_message(&*panic_info);
+                    eprintln!("voicsh: pipeline thread panicked: {msg}");
+                }
+            } else {
+                detached += 1;
+            }
+        }
+        detached
+    }
+}
+
+fn panic_message(panic_info: &(dyn std::any::Any + Send)) -> &str {
+    panic_info
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic_info.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("unknown panic")
 }
 
 /// Handle to a running pipeline.
 pub struct PipelineHandle {
     /// Flag to signal shutdown
     running: Arc<AtomicBool>,
-    /// Join handles for spawned threads
-    threads: Vec<JoinHandle<()>>,
+    /// The pipeline's threads
+    threads: PipelineThreads,
+    /// How long `stop()` waits for the threads to end
+    shutdown_deadline: Duration,
     /// Receiver for sink's finish() result
-    result_rx: Option<crossbeam_channel::Receiver<Option<String>>>,
+    result_rx: Option<Receiver<Option<String>>>,
 }
 
 impl PipelineHandle {
     /// Stops the pipeline gracefully and returns the sink's accumulated result.
     ///
-    /// Waits up to 5s for the result, then 1s for threads to finish.
-    /// After the deadline, remaining threads are detached — they die with the process.
-    pub fn stop(mut self) -> Option<String> {
+    /// Waits up to `RESULT_WAIT` for the result, then up to the configured
+    /// `shutdown_deadline` for threads to finish. Threads still running after
+    /// the deadline are detached — they die with the process.
+    pub fn stop(self) -> Option<String> {
         // Signal shutdown
         self.running.store(false, Ordering::SeqCst);
 
-        // Try to receive the result first — it may arrive before all threads finish
+        // The result may arrive before all threads finish
         // (e.g. sink sends result then its wrapper thread takes time to join).
-        // Allow up to 5s for in-flight transcription to complete.
         let result = self
             .result_rx
             .as_ref()
-            .and_then(|rx| rx.recv_timeout(Duration::from_secs(5)).ok().flatten());
+            .and_then(|rx| rx.recv_timeout(RESULT_WAIT).ok().flatten());
 
-        // Wait up to 1s more for threads to finish, joining completed ones
-        // to detect panics (CLAUDE.md: "Cleanup/shutdown errors → eprintln! with context").
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let poll_interval = Duration::from_millis(50);
-
-        loop {
-            // Drain finished threads, joining each to catch panics
-            let mut remaining = Vec::new();
-            for handle in self.threads.drain(..) {
-                if handle.is_finished() {
-                    if let Err(panic_info) = handle.join() {
-                        let msg = panic_info
-                            .downcast_ref::<&str>()
-                            .copied()
-                            .or_else(|| panic_info.downcast_ref::<String>().map(|s| s.as_str()))
-                            .unwrap_or("unknown panic");
-                        eprintln!("voicsh: pipeline thread panicked: {msg}");
-                    }
-                } else {
-                    remaining.push(handle);
-                }
-            }
-            self.threads = remaining;
-
-            if self.threads.is_empty() {
-                break;
-            }
-
-            if Instant::now() >= deadline {
-                eprintln!(
-                    "voicsh: shutdown timeout — {} thread(s) still running, detaching",
-                    self.threads.len()
-                );
-                // Dropping JoinHandles detaches threads; they die with the process.
-                break;
-            }
-
-            thread::sleep(poll_interval);
+        let detached = self.threads.join(self.shutdown_deadline);
+        if detached > 0 {
+            eprintln!("voicsh: shutdown timeout — {detached} thread(s) still running, detaching");
         }
 
         result
@@ -301,21 +353,20 @@ impl Pipeline {
             self.error_reporter.clone(),
         );
 
+        let mut threads = PipelineThreads::new();
+        threads.join_station(vad_runner);
+        threads.join_station(chunker_runner);
+        threads.join_station(transcriber_runner);
+
         // Wire correction station between transcriber and post-processors (if present)
-        let mut extra_threads: Vec<JoinHandle<()>> = Vec::new();
         let corrected_rx = if let Some(correction_station) = self.correction_station {
             let (correction_tx, correction_rx) = bounded(self.config.transcribe_buffer);
-            let correction_runner = StationRunner::spawn(
+            threads.join_station(StationRunner::spawn(
                 correction_station,
                 transcribe_rx,
                 correction_tx,
                 self.error_reporter.clone(),
-            );
-            extra_threads.push(thread::spawn(move || {
-                if let Err(msg) = correction_runner.join() {
-                    eprintln!("voicsh: {msg}");
-                }
-            }));
+            ));
             correction_rx
         } else {
             transcribe_rx
@@ -327,45 +378,27 @@ impl Pipeline {
         } else {
             let (post_tx, post_rx) = bounded(self.config.post_process_buffer);
             let post_station = PostProcessorStation::new(post_processors);
-            let post_runner = StationRunner::spawn(
+            threads.join_station(StationRunner::spawn(
                 post_station,
                 corrected_rx,
                 post_tx,
                 self.error_reporter.clone(),
-            );
-            extra_threads.push(thread::spawn(move || {
-                if let Err(msg) = post_runner.join() {
-                    eprintln!("voicsh: {msg}");
-                }
-            }));
+            ));
             post_rx
         };
 
         // For the terminal station, create a dummy output channel
         let (sink_out_tx, sink_out_rx) = bounded::<()>(self.config.transcribe_buffer);
 
-        let sink_runner = StationRunner::spawn(
+        threads.join_station(StationRunner::spawn(
             sink_station,
             sink_input_rx,
             sink_out_tx,
             self.error_reporter.clone(),
-        );
+        ));
 
-        // Drain the sink output in a separate thread
-        let drain_running = running.clone();
-        let drain_handle = thread::spawn(move || {
-            while drain_running.load(Ordering::SeqCst) {
-                if sink_out_rx
-                    .recv_timeout(Duration::from_millis(100))
-                    .is_err()
-                {
-                    // Timeout or disconnected - check if we should exit
-                    if !drain_running.load(Ordering::SeqCst) {
-                        break;
-                    }
-                }
-            }
-        });
+        // Drain the sink output until the sink station ends and disconnects it.
+        threads.spawn(move || for () in sink_out_rx {});
 
         // Start audio capture
         audio_source.start()?;
@@ -376,9 +409,13 @@ impl Pipeline {
         // Spawn audio polling thread
         let audio_running = running.clone();
         let audio_sequence = sequence.clone();
-        let audio_handle = thread::spawn(move || {
-            // Poll audio source at ~60Hz (every 16ms)
-            let poll_interval = Duration::from_millis(16);
+        threads.spawn(move || {
+            let pause = read_pause(source_is_finite);
+            let pace = || {
+                if let Some(pause) = pause {
+                    thread::sleep(pause);
+                }
+            };
 
             let mut consecutive_errors: u32 = 0;
             const MAX_CONSECUTIVE_ERRORS: u32 = 10;
@@ -400,7 +437,7 @@ impl Pipeline {
                             eprintln!("voicsh: check your microphone connection and try again");
                             break;
                         }
-                        thread::sleep(poll_interval);
+                        pace();
                         continue;
                     }
                 };
@@ -412,7 +449,7 @@ impl Pipeline {
                     }
                     // Live source (microphone): empty read is normal at startup
                     // while the audio device initializes. Keep polling.
-                    thread::sleep(poll_interval);
+                    pace();
                     continue;
                 }
 
@@ -429,7 +466,7 @@ impl Pipeline {
                     break;
                 }
 
-                thread::sleep(poll_interval);
+                pace();
             }
 
             if frames_sent == 0 && !source_is_finite {
@@ -444,38 +481,22 @@ impl Pipeline {
             }
         });
 
-        // Collect all thread handles
-        let mut threads = vec![audio_handle, drain_handle];
-        threads.extend(extra_threads);
-
-        // Wrap runner join handles
-        threads.push(thread::spawn(move || {
-            if let Err(msg) = vad_runner.join() {
-                eprintln!("voicsh: {msg}");
-            }
-        }));
-        threads.push(thread::spawn(move || {
-            if let Err(msg) = chunker_runner.join() {
-                eprintln!("voicsh: {msg}");
-            }
-        }));
-        threads.push(thread::spawn(move || {
-            if let Err(msg) = transcriber_runner.join() {
-                eprintln!("voicsh: {msg}");
-            }
-        }));
-        threads.push(thread::spawn(move || {
-            if let Err(msg) = sink_runner.join() {
-                eprintln!("voicsh: {msg}");
-            }
-        }));
-
         Ok(PipelineHandle {
             running,
             threads,
+            shutdown_deadline: self.config.shutdown_deadline,
             result_rx: Some(result_rx),
         })
     }
+}
+
+/// How long the audio thread pauses between reads, if at all.
+///
+/// A live microphone is polled at about 60 Hz (every 16 ms). A finite source
+/// (file, pipe) is read as fast as the pipeline accepts: `deliver_frame` blocks
+/// while the pipeline is full, so a pause would only slow the run down.
+fn read_pause(source_is_finite: bool) -> Option<Duration> {
+    (!source_is_finite).then_some(Duration::from_millis(16))
 }
 
 /// Hands `frame` to the VAD station; returns whether it was delivered.
@@ -652,6 +673,29 @@ mod tests {
         }
     }
 
+    /// A handle over `threads` with the production shutdown deadline.
+    fn handle_over(
+        running: Arc<AtomicBool>,
+        threads: PipelineThreads,
+        result_rx: Option<crossbeam_channel::Receiver<Option<String>>>,
+    ) -> PipelineHandle {
+        PipelineHandle {
+            running,
+            threads,
+            shutdown_deadline: PipelineConfig::default().shutdown_deadline,
+            result_rx,
+        }
+    }
+
+    /// Spawns a thread that ignores shutdown and never ends; it dies with the process.
+    fn spawn_stuck_thread(threads: &mut PipelineThreads) {
+        threads.spawn(|| {
+            loop {
+                thread::park();
+            }
+        });
+    }
+
     fn frame(sequence: u64) -> AudioFrame {
         AudioFrame::new(vec![0; 4], Instant::now(), sequence)
     }
@@ -711,6 +755,65 @@ mod tests {
     }
 
     #[test]
+    fn finite_source_is_read_as_fast_as_the_pipeline_accepts() {
+        // Pacing is the blocking send in `deliver_frame`, not a sleep.
+        assert_eq!(read_pause(true), None);
+    }
+
+    #[test]
+    fn live_source_is_polled_at_about_sixty_hertz() {
+        assert_eq!(read_pause(false), Some(Duration::from_millis(16)));
+    }
+
+    #[test]
+    fn finite_pipeline_winds_down_without_stop() {
+        // Once a finite source is exhausted, every thread must end on its own:
+        // one that waits for the running flag would outlive the run.
+        let config = PipelineConfig {
+            vad: VadConfig {
+                speech_threshold: 0.02,
+                silence_duration_ms: 200,
+                min_speech_ms: 50,
+                ..Default::default()
+            },
+            quiet: true,
+            ..Default::default()
+        };
+        let loud_phase = FramePhase {
+            samples: vec![10000i16; 160],
+            count: 15,
+        };
+        let quiet_phase = FramePhase {
+            samples: vec![0i16; 160],
+            count: 15,
+        };
+        let audio_source =
+            Box::new(MockAudioSource::new().with_frame_sequence(vec![loud_phase, quiet_phase]));
+        let transcriber = Arc::new(MockTranscriber::new("test-model").with_response("hello"));
+
+        let PipelineHandle {
+            running,
+            threads,
+            result_rx,
+            ..
+        } = Pipeline::new(config)
+            .start(audio_source, transcriber, Box::new(CollectorSink::new()))
+            .unwrap();
+
+        let result = result_rx
+            .expect("pipeline has a result channel")
+            .recv_timeout(RESULT_WATCHDOG)
+            .unwrap_or_else(|e| panic!("pipeline hung: no sink result ({e})"));
+        assert_eq!(result, Some("hello".to_string()));
+        assert_eq!(
+            threads.join(RESULT_WATCHDOG),
+            0,
+            "a pipeline thread outlived its exhausted source"
+        );
+        assert!(running.load(Ordering::SeqCst), "nothing called stop()");
+    }
+
+    #[test]
     fn test_config_default() {
         let config = PipelineConfig::default();
         assert_eq!(config.audio_buffer, 1024);
@@ -718,6 +821,7 @@ mod tests {
         assert_eq!(config.vad_buffer, 1024);
         assert_eq!(config.chunk_buffer, 16);
         assert_eq!(config.transcribe_buffer, 16);
+        assert_eq!(config.shutdown_deadline, Duration::from_secs(1));
         assert_eq!(config.verbosity, 0);
         assert!(config.auto_level);
         assert!(!config.quiet);
@@ -768,11 +872,7 @@ mod tests {
     #[test]
     fn test_handle_is_running() {
         let running = Arc::new(AtomicBool::new(true));
-        let handle = PipelineHandle {
-            running: running.clone(),
-            threads: vec![],
-            result_rx: None,
-        };
+        let handle = handle_over(running.clone(), PipelineThreads::new(), None);
 
         assert!(handle.is_running());
 
@@ -783,11 +883,7 @@ mod tests {
     #[test]
     fn test_handle_stop_returns_none_without_result() {
         let running = Arc::new(AtomicBool::new(true));
-        let handle = PipelineHandle {
-            running,
-            threads: vec![],
-            result_rx: None,
-        };
+        let handle = handle_over(running, PipelineThreads::new(), None);
 
         let result = handle.stop();
         assert!(result.is_none());
@@ -800,11 +896,7 @@ mod tests {
         result_tx.send(Some("test".to_string())).unwrap();
         drop(result_tx);
 
-        let handle = PipelineHandle {
-            running: running.clone(),
-            threads: vec![],
-            result_rx: Some(result_rx),
-        };
+        let handle = handle_over(running.clone(), PipelineThreads::new(), Some(result_rx));
 
         assert!(running.load(Ordering::SeqCst));
         let _result = handle.stop();
@@ -818,11 +910,7 @@ mod tests {
         result_tx.send(Some("collected text".to_string())).unwrap();
         drop(result_tx);
 
-        let handle = PipelineHandle {
-            running,
-            threads: vec![],
-            result_rx: Some(result_rx),
-        };
+        let handle = handle_over(running, PipelineThreads::new(), Some(result_rx));
 
         let result = handle.stop();
         assert_eq!(result, Some("collected text".to_string()));
@@ -835,11 +923,7 @@ mod tests {
         // Drop sender immediately so recv returns Err(disconnected)
         drop(result_tx);
 
-        let handle = PipelineHandle {
-            running,
-            threads: vec![],
-            result_rx: Some(result_rx),
-        };
+        let handle = handle_over(running, PipelineThreads::new(), Some(result_rx));
 
         let result = handle.stop();
         assert!(result.is_none());
@@ -900,11 +984,7 @@ mod tests {
         let running = Arc::new(AtomicBool::new(true));
         let (_, result_rx) = bounded::<Option<String>>(1);
 
-        let handle = PipelineHandle {
-            running: running.clone(),
-            threads: vec![],
-            result_rx: Some(result_rx),
-        };
+        let handle = handle_over(running.clone(), PipelineThreads::new(), Some(result_rx));
 
         // Handle should report running
         assert!(handle.is_running());
@@ -916,7 +996,6 @@ mod tests {
     #[test]
     fn test_pipeline_full_cycle() {
         // Full integration test with mock clock and frame sequence.
-        // Audio thread sleeps 16ms per frame, so we keep counts low for speed.
         let mock_clock = Arc::new(MockClock::new());
 
         let config = PipelineConfig {
@@ -934,7 +1013,6 @@ mod tests {
         let pipeline = Pipeline::new(config).with_clock(mock_clock.clone());
 
         // Each frame = 160 samples at 16kHz = 10ms audio.
-        // Audio thread sleeps 16ms/frame, so 15 frames ≈ 240ms wall time.
         let loud_phase = FramePhase {
             samples: vec![10000i16; 160],
             count: 15,
@@ -978,7 +1056,6 @@ mod tests {
 
         let pipeline = Pipeline::new(config).with_clock(mock_clock.clone());
 
-        // Keep frame counts low: audio thread sleeps 16ms/frame
         let loud_phase = FramePhase {
             samples: vec![10000i16; 160],
             count: 15,
@@ -1037,15 +1114,12 @@ mod tests {
         // wrapper now logs via eprintln instead of silently swallowing.
         // We verify the pipeline completes stop() without hanging.
         let running = Arc::new(AtomicBool::new(true));
-        let panicking_handle = thread::spawn(|| {
+        let mut threads = PipelineThreads::new();
+        threads.spawn(|| {
             panic!("intentional test panic");
         });
 
-        let handle = PipelineHandle {
-            running: running.clone(),
-            threads: vec![panicking_handle],
-            result_rx: None,
-        };
+        let handle = handle_over(running.clone(), threads, None);
 
         // stop() must return without hanging — the panic is logged to stderr
         let result = handle.stop();
@@ -1061,36 +1135,57 @@ mod tests {
 
     #[test]
     fn test_pipeline_stop_timeout_on_stuck_thread() {
-        // A thread that blocks indefinitely should not hang stop().
-        // stop() must return within the 1s deadline + margin.
+        // A thread that blocks indefinitely must not hang stop(): once the
+        // shutdown deadline passes, stop() detaches it and returns.
         let running = Arc::new(AtomicBool::new(true));
+        let mut threads = PipelineThreads::new();
+        spawn_stuck_thread(&mut threads);
 
-        // Ignores the running flag and never finishes; it dies with the process.
-        let stuck_handle = thread::spawn(|| {
-            loop {
-                thread::park();
-            }
+        let mut handle = handle_over(running.clone(), threads, None);
+        handle.shutdown_deadline = Duration::ZERO;
+
+        // stop() runs on its own thread so a hang fails the test instead of the suite.
+        let (stopped_tx, stopped_rx) = bounded(1);
+        thread::spawn(move || {
+            stopped_tx
+                .send(handle.stop())
+                .expect("test waits for stop()");
         });
+        let result = stopped_rx
+            .recv_timeout(RESULT_WATCHDOG)
+            .expect("stop() hung on a stuck thread instead of detaching it");
 
-        let handle = PipelineHandle {
-            running: running.clone(),
-            threads: vec![stuck_handle],
-            result_rx: None,
-        };
-
-        let start = Instant::now();
-        let result = handle.stop();
-        let elapsed = start.elapsed();
-
-        assert!(
-            elapsed < Duration::from_secs(2),
-            "stop() took {:?} — should complete within 2s (production timeout is 1s)",
-            elapsed
-        );
         assert!(result.is_none(), "Stuck pipeline should return None");
         assert!(
             !running.load(Ordering::SeqCst),
             "Running flag should be false after stop"
+        );
+    }
+
+    #[test]
+    fn joining_threads_detaches_one_still_running_at_the_deadline() {
+        let mut threads = PipelineThreads::new();
+        spawn_stuck_thread(&mut threads);
+
+        assert_eq!(threads.join(Duration::ZERO), 1);
+    }
+
+    #[test]
+    fn joining_threads_returns_as_soon_as_all_have_ended() {
+        let mut threads = PipelineThreads::new();
+        let (release_tx, release_rx) = bounded::<()>(0);
+        for _ in 0..3 {
+            let release_rx = release_rx.clone();
+            threads.spawn(move || for () in release_rx {});
+        }
+        drop(release_tx);
+
+        // The deadline is only a watchdog: a join that waited for it fails here.
+        let started = Instant::now();
+        assert_eq!(threads.join(RESULT_WATCHDOG), 0);
+        assert!(
+            started.elapsed() < RESULT_WATCHDOG,
+            "join waited for the deadline"
         );
     }
 
@@ -1121,10 +1216,6 @@ mod tests {
         let handle = pipeline.start(audio_source, transcriber, sink).unwrap();
         assert!(handle.is_running());
 
-        // Brief wait to allow some frames to flow
-        thread::sleep(Duration::from_millis(50));
-
-        // Stop immediately
         let result = handle.stop();
         assert!(result.is_none());
     }
