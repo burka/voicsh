@@ -411,7 +411,8 @@ impl Transcriber for WhisperTranscriber {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
+    use crate::stt::test_models::{fast_whisper_model, language_for_model};
+    use std::sync::OnceLock;
     use tempfile::NamedTempFile;
 
     #[test]
@@ -534,160 +535,45 @@ mod tests {
         assert_eq!(cloned.idle_unload_after, None);
     }
 
-    // Integration tests — run automatically when any model is installed,
-    // print a visible warning and skip when not.
+    // Real-model tests — run when a fast model (see `test_models`) is
+    // installed, print a visible warning and skip when not.
+    //
+    // Inference dominates their cost (model load is ~0.1 s), so tests that do
+    // not change the model's load state share one transcriber and one result
+    // per input, computed once per test process.
 
-    /// Models to try, best-to-worst for English transcription tests.
-    const MODEL_CANDIDATES: &[&str] = &[
-        "base.en",
-        "small.en",
-        "tiny.en",
-        "medium.en",
-        "base",
-        "small",
-        "tiny",
-        "medium",
-        "large-v3-turbo",
-    ];
+    /// One second of silence at 16 kHz.
+    static SILENCE: [i16; 16_000] = [0; 16_000];
 
-    /// Look for a model file in the cache dir and local `models/` dir.
-    fn try_find_model(name: &str) -> Option<PathBuf> {
-        let filename = format!("ggml-{}.bin", name);
+    /// Words of the `quick_brown_fox.wav` fixture:
+    /// "The quick brown fox jumps over the lazy dog."
+    const FIXTURE_WORDS: &[&str] = &["quick", "brown", "fox", "lazy", "dog"];
 
-        if let Ok(home) = std::env::var("HOME") {
-            let path = PathBuf::from(home)
-                .join(".cache/voicsh/models")
-                .join(&filename);
-            if path.exists() {
-                return Some(path);
-            }
-        }
-
-        let local = PathBuf::from("models").join(&filename);
-        if local.exists() {
-            return Some(local);
-        }
-
-        None
-    }
-
-    /// Find any installed model from `MODEL_CANDIDATES`.
-    /// Prints a big warning and returns `None` if nothing is installed.
-    fn require_any_model() -> Option<PathBuf> {
-        for name in MODEL_CANDIDATES {
-            if let Some(path) = try_find_model(name) {
-                return Some(path);
-            }
-        }
-        eprintln!();
-        eprintln!("  ╔══════════════════════════════════════════════════════════════╗");
-        eprintln!("  ║  WARNING: NO WHISPER MODEL FOUND — SKIPPING TEST            ║");
-        eprintln!("  ║                                                              ║");
-        eprintln!("  ║  Install any model to enable whisper tests:                  ║");
-        eprintln!("  ║                                                              ║");
-        eprintln!("  ║    cargo run -- models install base.en                       ║");
-        eprintln!("  ║                                                              ║");
-        eprintln!("  ╚══════════════════════════════════════════════════════════════╝");
-        eprintln!();
-        None
-    }
-
-    /// Detect language setting for a model path (English-only → "en", multilingual → "auto").
-    fn language_for_model(path: &Path) -> &'static str {
-        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-        if stem.ends_with(".en") {
-            "en"
-        } else {
-            defaults::AUTO_LANGUAGE
-        }
-    }
-
-    #[test]
-    fn test_whisper_transcriber_with_real_model() {
-        let Some(model_path) = require_any_model() else {
-            return;
-        };
-
+    fn test_config(model_path: PathBuf, idle_unload_after: Option<Duration>) -> WhisperConfig {
         let language = language_for_model(&model_path).to_string();
-        let config = WhisperConfig {
+        WhisperConfig {
             model_path,
             language,
             threads: Some(4),
             use_gpu: true,
-            idle_unload_after: Some(Duration::from_secs(300)),
-        };
-
-        let transcriber = WhisperTranscriber::new(config).unwrap();
-        assert!(transcriber.is_ready());
-        assert!(!transcriber.model_name().is_empty());
+            idle_unload_after,
+        }
     }
 
-    #[test]
-    fn test_whisper_transcribe_silence() {
-        let Some(model_path) = require_any_model() else {
-            return;
-        };
-
-        let language = language_for_model(&model_path).to_string();
-        let config = WhisperConfig {
-            model_path,
-            language,
-            threads: Some(4),
-            use_gpu: true,
-            idle_unload_after: Some(Duration::from_secs(300)),
-        };
-
-        let transcriber = WhisperTranscriber::new(config).unwrap();
-
-        let audio = vec![0i16; 16000];
-        let result = transcriber.transcribe(&audio);
-
-        assert!(result.is_ok());
-        let output = result.unwrap();
-        println!(
-            "Transcription result: '{}' (lang={}, conf={})",
-            output.text, output.language, output.confidence
-        );
-    }
-
-    #[test]
-    fn test_transcribe_known_speech() {
-        let Some(model_path) = require_any_model() else {
-            return;
-        };
+    fn fixture_samples() -> Vec<i16> {
         let wav_path =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/quick_brown_fox.wav");
+        let wav_data = std::fs::read(&wav_path)
+            .unwrap_or_else(|e| panic!("WAV fixture not readable at {wav_path:?}: {e}"));
+        crate::audio::wav::WavAudioSource::from_reader(Box::new(std::io::Cursor::new(wav_data)))
+            .unwrap()
+            .into_samples()
+    }
 
-        assert!(wav_path.exists(), "WAV fixture not found at {:?}", wav_path);
-
-        let language = language_for_model(&model_path).to_string();
-        let config = WhisperConfig {
-            model_path,
-            language,
-            threads: Some(4),
-            use_gpu: true,
-            idle_unload_after: Some(Duration::from_secs(300)),
-        };
-
-        let transcriber = WhisperTranscriber::new(config).unwrap();
-
-        let wav_data = std::fs::read(&wav_path).unwrap();
-        let source = crate::audio::wav::WavAudioSource::from_reader(Box::new(
-            std::io::Cursor::new(wav_data),
-        ))
-        .unwrap();
-        let samples = source.into_samples();
-
-        let result = transcriber.transcribe(&samples).unwrap();
+    /// Assert `result` is the fixture sentence, transcribed with confidence.
+    fn assert_fixture_transcription(result: &TranscriptionResult) {
         let text = result.text.to_lowercase();
-
-        println!(
-            "Transcription: '{}' (lang={}, conf={:.2})",
-            result.text, result.language, result.confidence
-        );
-
-        // The fixture says "The quick brown fox jumps over the lazy dog."
-        for word in &["quick", "brown", "fox", "lazy", "dog"] {
+        for word in FIXTURE_WORDS {
             assert!(
                 text.contains(word),
                 "Expected '{}' in transcription: '{}'",
@@ -700,6 +586,82 @@ mod tests {
             "Confidence too low: {}",
             result.confidence
         );
+    }
+
+    /// Transcriber shared by tests that never unload it (no idle unload).
+    fn shared_transcriber() -> Option<&'static WhisperTranscriber> {
+        static SHARED: OnceLock<Option<WhisperTranscriber>> = OnceLock::new();
+        SHARED
+            .get_or_init(|| {
+                let model_path = fast_whisper_model()?;
+                Some(WhisperTranscriber::new(test_config(model_path, None)).unwrap())
+            })
+            .as_ref()
+    }
+
+    /// [`SILENCE`] transcribed once by [`shared_transcriber`].
+    fn shared_silence_result() -> Option<&'static TranscriptionResult> {
+        static RESULT: OnceLock<Option<TranscriptionResult>> = OnceLock::new();
+        RESULT
+            .get_or_init(|| Some(shared_transcriber()?.transcribe(&SILENCE).unwrap()))
+            .as_ref()
+    }
+
+    /// The speech fixture transcribed once by [`shared_transcriber`].
+    fn shared_speech_result() -> Option<&'static TranscriptionResult> {
+        static RESULT: OnceLock<Option<TranscriptionResult>> = OnceLock::new();
+        RESULT
+            .get_or_init(|| {
+                Some(
+                    shared_transcriber()?
+                        .transcribe(&fixture_samples())
+                        .unwrap(),
+                )
+            })
+            .as_ref()
+    }
+
+    #[test]
+    fn test_whisper_transcriber_with_real_model() {
+        let Some(transcriber) = shared_transcriber() else {
+            return;
+        };
+        let model_path = fast_whisper_model().unwrap();
+        assert!(transcriber.is_ready());
+        assert_eq!(
+            Some(transcriber.model_name()),
+            model_path.file_stem().and_then(|s| s.to_str())
+        );
+    }
+
+    #[test]
+    fn test_whisper_transcribe_silence() {
+        let Some(output) = shared_silence_result() else {
+            return;
+        };
+        println!(
+            "Transcription result: '{}' (lang={}, conf={})",
+            output.text, output.language, output.confidence
+        );
+        // Silence must not produce a sentence; at most a short hallucination.
+        assert!(
+            output.text.len() < 50,
+            "Expected short/empty text for silence, got {} chars: '{}'",
+            output.text.len(),
+            output.text
+        );
+    }
+
+    #[test]
+    fn test_transcribe_known_speech() {
+        let Some(result) = shared_speech_result() else {
+            return;
+        };
+        println!(
+            "Transcription: '{}' (lang={}, conf={:.2})",
+            result.text, result.language, result.confidence
+        );
+        assert_fixture_transcription(result);
     }
 
     #[test]
@@ -723,63 +685,48 @@ mod tests {
         _assert_transcriber_trait_bounds::<WhisperTranscriber>();
     }
 
-    #[cfg(feature = "whisper")]
+    /// A fresh transcriber that unloads after `idle_unload_after` on a
+    /// [`MockClock`](crate::audio::vad::MockClock) the test advances.
+    fn transcriber_with_mock_clock(
+        idle_unload_after: Option<Duration>,
+    ) -> Option<(WhisperTranscriber, Arc<crate::audio::vad::MockClock>)> {
+        let model_path = fast_whisper_model()?;
+        let clock = Arc::new(crate::audio::vad::MockClock::new());
+        let transcriber = WhisperTranscriber::new_with_clock(
+            test_config(model_path, idle_unload_after),
+            clock.clone(),
+        )
+        .unwrap();
+        Some((transcriber, clock))
+    }
+
     #[test]
     fn whisper_transcriber_is_loaded_after_new() {
-        let Some(model_path) = require_any_model() else {
+        let Some((transcriber, _clock)) = transcriber_with_mock_clock(None) else {
             return;
         };
-        let language = language_for_model(&model_path).to_string();
-        let config = WhisperConfig {
-            model_path,
-            language,
-            threads: Some(4),
-            use_gpu: true,
-            idle_unload_after: Some(Duration::from_secs(300)),
-        };
-        let transcriber = WhisperTranscriber::new(config).unwrap();
         assert_eq!(transcriber.is_loaded(), true);
     }
 
-    #[cfg(feature = "whisper")]
     #[test]
     fn whisper_transcriber_is_loaded_after_transcribe() {
-        let Some(model_path) = require_any_model() else {
+        let Some(silence) = shared_silence_result() else {
             return;
         };
-        let language = language_for_model(&model_path).to_string();
-        let config = WhisperConfig {
-            model_path,
-            language,
-            threads: Some(4),
-            use_gpu: true,
-            idle_unload_after: Some(Duration::from_secs(300)),
-        };
-        let transcriber = WhisperTranscriber::new(config).unwrap();
-        let silence = vec![0i16; 16000];
-        let result = transcriber.transcribe(&silence);
-        assert!(result.is_ok(), "transcribe failed: {:?}", result.err());
-        assert_eq!(transcriber.is_loaded(), true);
+        assert!(
+            silence.text.len() < 50,
+            "unexpected transcription of silence: '{}'",
+            silence.text
+        );
+        assert_eq!(shared_transcriber().unwrap().is_loaded(), true);
     }
 
-    #[cfg(feature = "whisper")]
     #[test]
     fn whisper_try_unload_before_threshold_keeps_context() {
-        use crate::audio::vad::MockClock;
-
-        let Some(model_path) = require_any_model() else {
+        let Some((transcriber, clock)) = transcriber_with_mock_clock(Some(Duration::from_secs(5)))
+        else {
             return;
         };
-        let language = language_for_model(&model_path).to_string();
-        let config = WhisperConfig {
-            model_path,
-            language,
-            threads: Some(4),
-            use_gpu: true,
-            idle_unload_after: Some(Duration::from_secs(5)),
-        };
-        let clock = Arc::new(MockClock::new());
-        let transcriber = WhisperTranscriber::new_with_clock(config, clock.clone()).unwrap();
 
         clock.advance(Duration::from_secs(4));
 
@@ -787,24 +734,12 @@ mod tests {
         assert_eq!(transcriber.is_loaded(), true);
     }
 
-    #[cfg(feature = "whisper")]
     #[test]
     fn whisper_try_unload_after_threshold_drops_context() {
-        use crate::audio::vad::MockClock;
-
-        let Some(model_path) = require_any_model() else {
+        let Some((transcriber, clock)) = transcriber_with_mock_clock(Some(Duration::from_secs(5)))
+        else {
             return;
         };
-        let language = language_for_model(&model_path).to_string();
-        let config = WhisperConfig {
-            model_path,
-            language,
-            threads: Some(4),
-            use_gpu: true,
-            idle_unload_after: Some(Duration::from_secs(5)),
-        };
-        let clock = Arc::new(MockClock::new());
-        let transcriber = WhisperTranscriber::new_with_clock(config, clock.clone()).unwrap();
 
         clock.advance(Duration::from_secs(6));
 
@@ -812,24 +747,12 @@ mod tests {
         assert_eq!(transcriber.is_loaded(), false);
     }
 
-    #[cfg(feature = "whisper")]
     #[test]
     fn whisper_try_unload_is_idempotent() {
-        use crate::audio::vad::MockClock;
-
-        let Some(model_path) = require_any_model() else {
+        let Some((transcriber, clock)) = transcriber_with_mock_clock(Some(Duration::from_secs(5)))
+        else {
             return;
         };
-        let language = language_for_model(&model_path).to_string();
-        let config = WhisperConfig {
-            model_path,
-            language,
-            threads: Some(4),
-            use_gpu: true,
-            idle_unload_after: Some(Duration::from_secs(5)),
-        };
-        let clock = Arc::new(MockClock::new());
-        let transcriber = WhisperTranscriber::new_with_clock(config, clock.clone()).unwrap();
 
         clock.advance(Duration::from_secs(6));
 
@@ -842,24 +765,11 @@ mod tests {
         assert_eq!(transcriber.is_loaded(), false);
     }
 
-    #[cfg(feature = "whisper")]
     #[test]
     fn whisper_try_unload_with_none_threshold_never_unloads() {
-        use crate::audio::vad::MockClock;
-
-        let Some(model_path) = require_any_model() else {
+        let Some((transcriber, clock)) = transcriber_with_mock_clock(None) else {
             return;
         };
-        let language = language_for_model(&model_path).to_string();
-        let config = WhisperConfig {
-            model_path,
-            language,
-            threads: Some(4),
-            use_gpu: true,
-            idle_unload_after: None,
-        };
-        let clock = Arc::new(MockClock::new());
-        let transcriber = WhisperTranscriber::new_with_clock(config, clock.clone()).unwrap();
 
         clock.advance(Duration::from_secs(3600));
 
@@ -867,40 +777,22 @@ mod tests {
         assert_eq!(transcriber.is_loaded(), true);
     }
 
-    #[cfg(feature = "whisper")]
     #[test]
     fn whisper_transcribe_after_unload_reloads_lazily() {
-        use crate::audio::vad::MockClock;
-
-        let Some(model_path) = require_any_model() else {
+        let Some((transcriber, clock)) = transcriber_with_mock_clock(Some(Duration::from_secs(5)))
+        else {
             return;
         };
-        let language = language_for_model(&model_path).to_string();
-        let config = WhisperConfig {
-            model_path,
-            language,
-            threads: Some(4),
-            use_gpu: true,
-            idle_unload_after: Some(Duration::from_secs(5)),
-        };
-        let clock = Arc::new(MockClock::new());
-        let transcriber = WhisperTranscriber::new_with_clock(config, clock.clone()).unwrap();
 
         // Advance past the idle threshold and unload
         clock.advance(Duration::from_secs(6));
         assert_eq!(transcriber.try_unload_if_idle(), true);
         assert_eq!(transcriber.is_loaded(), false);
 
-        // transcribe() on unloaded model — silence, 1 second at 16 kHz
-        let silence = vec![0i16; 16000];
-        let result = transcriber.transcribe(&silence);
-        assert!(
-            result.is_ok(),
-            "expected ok after lazy reload, got {:?}",
-            result.err()
-        );
-
-        let output = result.unwrap();
+        // transcribe() on the unloaded model must reload it
+        let output = transcriber
+            .transcribe(&SILENCE)
+            .unwrap_or_else(|e| panic!("expected ok after lazy reload, got {e:?}"));
         assert!(
             output.text.len() < 50,
             "unexpected non-empty transcription of silence: '{}'",
@@ -911,72 +803,27 @@ mod tests {
         assert_eq!(transcriber.is_loaded(), true);
     }
 
-    #[cfg(feature = "whisper")]
     #[test]
     fn whisper_transcribe_after_unload_known_speech() {
-        use crate::audio::vad::MockClock;
-
-        let Some(model_path) = require_any_model() else {
+        let Some((transcriber, clock)) = transcriber_with_mock_clock(Some(Duration::from_secs(5)))
+        else {
             return;
         };
-
-        let wav_path =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/quick_brown_fox.wav");
-        assert!(wav_path.exists(), "WAV fixture not found at {:?}", wav_path);
-
-        let language = language_for_model(&model_path).to_string();
-        let config = WhisperConfig {
-            model_path,
-            language,
-            threads: Some(4),
-            use_gpu: true,
-            idle_unload_after: Some(Duration::from_secs(5)),
-        };
-        let clock = Arc::new(MockClock::new());
-        let transcriber = WhisperTranscriber::new_with_clock(config, clock.clone()).unwrap();
 
         // Advance past the idle threshold and unload
         clock.advance(Duration::from_secs(6));
         assert_eq!(transcriber.try_unload_if_idle(), true);
         assert_eq!(transcriber.is_loaded(), false);
 
-        // Load the fixture audio
-        let wav_data = std::fs::read(&wav_path).unwrap();
-        let source = crate::audio::wav::WavAudioSource::from_reader(Box::new(
-            std::io::Cursor::new(wav_data),
-        ))
-        .unwrap();
-        let audio = source.into_samples();
-
         // transcribe() must reload the model and produce correct output
-        let result = transcriber.transcribe(&audio);
-        assert!(
-            result.is_ok(),
-            "expected ok after lazy reload, got {:?}",
-            result.err()
-        );
-
-        let output = result.unwrap();
-        let text = output.text.to_lowercase();
-
+        let output = transcriber
+            .transcribe(&fixture_samples())
+            .unwrap_or_else(|e| panic!("expected ok after lazy reload, got {e:?}"));
         println!(
             "Post-unload transcription: '{}' (lang={}, conf={:.2})",
             output.text, output.language, output.confidence
         );
-
-        for word in &["quick", "brown", "fox", "lazy", "dog"] {
-            assert!(
-                text.contains(word),
-                "Expected '{}' in post-unload transcription: '{}'",
-                word,
-                text
-            );
-        }
-        assert!(
-            output.confidence > 0.5,
-            "Confidence too low after reload: {}",
-            output.confidence
-        );
+        assert_fixture_transcription(&output);
 
         // Model must be loaded again after transcription
         assert_eq!(transcriber.is_loaded(), true);

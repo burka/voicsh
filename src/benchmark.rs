@@ -710,17 +710,14 @@ mod tests {
 
     #[test]
     fn test_resource_monitor_default() {
+        // `new()` is covered by test_resource_monitor_new; every monitor costs
+        // full process-table scans, so this test builds only the default one.
         let monitor = ResourceMonitor::default();
-        let monitor2 = ResourceMonitor::new();
 
-        // Both should be functional and return valid stats
-        let (cpu1, _, mem1) = monitor.get_current_stats();
-        let (cpu2, _, mem2) = monitor2.get_current_stats();
+        let (cpu, _, mem) = monitor.get_current_stats();
 
-        assert!(cpu1 >= 0.0);
-        assert!(mem1 >= 0.0);
-        assert!(cpu2 >= 0.0);
-        assert!(mem2 >= 0.0);
+        assert!(cpu >= 0.0);
+        assert!(mem >= 0.0);
     }
 
     #[test]
@@ -741,9 +738,9 @@ mod tests {
 
     #[test]
     fn test_backend_info_cpu_always_active() {
-        let system_info = SystemInfo::detect();
-        let cpu_backends: Vec<_> = system_info
-            .available_backends
+        // The backend list is compile-time only; no need for a full system scan.
+        let available_backends = SystemInfo::detect_available_backends();
+        let cpu_backends: Vec<_> = available_backends
             .iter()
             .filter(|b| b.name == "CPU")
             .collect();

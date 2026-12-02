@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const EXTENSION_JS: &str = include_str!("../gnome/voicsh@voic.sh/extension.js");
@@ -58,28 +58,9 @@ pub fn uninstall_gnome_extension() -> Result<()> {
 }
 
 fn install_extension_files() -> Result<()> {
-    // Get extension directory
     let extension_dir = get_extension_dir()?;
     let schemas_dir = extension_dir.join("schemas");
-
-    // Create directories
-    fs::create_dir_all(&schemas_dir).context("Failed to create extension directories")?;
-
-    // Write extension files
-    fs::write(extension_dir.join("extension.js"), EXTENSION_JS)
-        .context("Failed to write extension.js")?;
-
-    fs::write(extension_dir.join("metadata.json"), METADATA_JSON)
-        .context("Failed to write metadata.json")?;
-
-    fs::write(extension_dir.join("stylesheet.css"), STYLESHEET_CSS)
-        .context("Failed to write stylesheet.css")?;
-
-    fs::write(
-        schemas_dir.join("org.gnome.shell.extensions.voicsh.gschema.xml"),
-        GSCHEMA_XML,
-    )
-    .context("Failed to write gschema.xml")?;
+    write_extension_files(&extension_dir)?;
 
     // Compile schemas
     let compile_status = Command::new("glib-compile-schemas")
@@ -151,22 +132,38 @@ fn user_extensions_globally_disabled(gsettings_value: &str) -> bool {
     gsettings_value.trim() == "true"
 }
 
+/// Write the embedded extension files into `extension_dir`, creating it.
+fn write_extension_files(extension_dir: &Path) -> Result<()> {
+    let schemas_dir = extension_dir.join("schemas");
+    fs::create_dir_all(&schemas_dir).context("Failed to create extension directories")?;
+
+    fs::write(extension_dir.join("extension.js"), EXTENSION_JS)
+        .context("Failed to write extension.js")?;
+
+    fs::write(extension_dir.join("metadata.json"), METADATA_JSON)
+        .context("Failed to write metadata.json")?;
+
+    fs::write(extension_dir.join("stylesheet.css"), STYLESHEET_CSS)
+        .context("Failed to write stylesheet.css")?;
+
+    fs::write(
+        schemas_dir.join("org.gnome.shell.extensions.voicsh.gschema.xml"),
+        GSCHEMA_XML,
+    )
+    .context("Failed to write gschema.xml")?;
+
+    Ok(())
+}
+
 /// Migration: remove the old `voicsh@voicsh.dev` extension directory.
 /// This cleanup can be removed after a few releases.
 fn remove_old_extension_dir() {
-    let extensions_dir = if let Ok(data_home) = std::env::var("XDG_DATA_HOME") {
-        PathBuf::from(data_home)
-            .join("gnome-shell")
-            .join("extensions")
-    } else if let Ok(home) = std::env::var("HOME") {
-        PathBuf::from(home).join(".local/share/gnome-shell/extensions")
-    } else {
-        return;
-    };
-    remove_old_extension_from(&extensions_dir);
+    if let Some(extensions_dir) = extensions_dir_from(|key| std::env::var(key).ok()) {
+        remove_old_extension_from(&extensions_dir);
+    }
 }
 
-fn remove_old_extension_from(extensions_dir: &std::path::Path) {
+fn remove_old_extension_from(extensions_dir: &Path) {
     let old_uuid = "voicsh@voicsh.dev";
     let old_dir = extensions_dir.join(old_uuid);
     if old_dir.exists() {
@@ -178,18 +175,19 @@ fn remove_old_extension_from(extensions_dir: &std::path::Path) {
 }
 
 fn get_extension_dir() -> Result<PathBuf> {
-    if let Ok(data_home) = std::env::var("XDG_DATA_HOME") {
-        Ok(PathBuf::from(data_home)
-            .join("gnome-shell")
-            .join("extensions")
-            .join(EXTENSION_UUID))
-    } else if let Ok(home) = std::env::var("HOME") {
-        Ok(PathBuf::from(home)
-            .join(".local/share/gnome-shell/extensions")
-            .join(EXTENSION_UUID))
-    } else {
-        anyhow::bail!("Could not determine user data directory")
-    }
+    extensions_dir_from(|key| std::env::var(key).ok())
+        .map(|dir| dir.join(EXTENSION_UUID))
+        .context("Could not determine user data directory: set HOME or XDG_DATA_HOME")
+}
+
+/// The user's GNOME Shell extensions directory: `$XDG_DATA_HOME/gnome-shell/extensions`,
+/// else `$HOME/.local/share/gnome-shell/extensions`. `env` looks up an
+/// environment variable; `None` when neither is set.
+fn extensions_dir_from(env: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let data_home = env("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env("HOME").map(|home| PathBuf::from(home).join(".local/share")))?;
+    Some(data_home.join("gnome-shell").join("extensions"))
 }
 
 #[cfg(test)]
@@ -279,50 +277,48 @@ mod tests {
         );
     }
 
+    /// Looks variables up in `vars` instead of the process environment, so
+    /// tests never mutate process-global state.
+    fn env_of<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |key| {
+            vars.iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.to_string())
+        }
+    }
+
+    #[test]
+    fn extensions_dir_prefers_xdg_data_home() {
+        let dir = extensions_dir_from(env_of(&[
+            ("XDG_DATA_HOME", "/data"),
+            ("HOME", "/home/testuser"),
+        ]));
+        assert_eq!(dir, Some(PathBuf::from("/data/gnome-shell/extensions")));
+    }
+
+    #[test]
+    fn extensions_dir_falls_back_to_home() {
+        let dir = extensions_dir_from(env_of(&[("HOME", "/home/testuser")]));
+        assert_eq!(
+            dir,
+            Some(PathBuf::from(
+                "/home/testuser/.local/share/gnome-shell/extensions"
+            ))
+        );
+    }
+
+    #[test]
+    fn extensions_dir_none_without_home_or_xdg() {
+        assert_eq!(extensions_dir_from(env_of(&[])), None);
+    }
+
     #[test]
     fn test_install_to_tempdir() {
-        // Create temp directory
         let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
-        let temp_home = temp_dir.path().to_path_buf();
-
-        // Set HOME env for this test
-        crate::sys::set_env("HOME", temp_home.to_str().expect("valid UTF-8 path"));
-        crate::sys::remove_env("XDG_DATA_HOME");
-
-        // Get expected paths
-        let extension_dir = temp_home
-            .join(".local/share/gnome-shell/extensions")
-            .join(EXTENSION_UUID);
+        let extension_dir = temp_dir.path().join(EXTENSION_UUID);
         let schemas_dir = extension_dir.join("schemas");
 
-        // Create directories
-        fs::create_dir_all(&schemas_dir).expect("Failed to create test directories");
-
-        // Write files (simulating install_extension_files logic without external commands)
-        fs::write(extension_dir.join("extension.js"), EXTENSION_JS)
-            .expect("Failed to write extension.js");
-
-        fs::write(extension_dir.join("metadata.json"), METADATA_JSON)
-            .expect("Failed to write metadata.json");
-
-        fs::write(extension_dir.join("stylesheet.css"), STYLESHEET_CSS)
-            .expect("Failed to write stylesheet.css");
-
-        fs::write(
-            schemas_dir.join("org.gnome.shell.extensions.voicsh.gschema.xml"),
-            GSCHEMA_XML,
-        )
-        .expect("Failed to write gschema.xml");
-
-        // Verify files exist and have expected content
-        assert!(extension_dir.join("extension.js").exists());
-        assert!(extension_dir.join("metadata.json").exists());
-        assert!(extension_dir.join("stylesheet.css").exists());
-        assert!(
-            schemas_dir
-                .join("org.gnome.shell.extensions.voicsh.gschema.xml")
-                .exists()
-        );
+        write_extension_files(&extension_dir).expect("Failed to write extension files");
 
         let written_js =
             fs::read_to_string(extension_dir.join("extension.js")).expect("Failed to read file");

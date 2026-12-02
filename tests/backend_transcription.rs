@@ -1,41 +1,24 @@
 #![cfg(feature = "whisper")]
 
+//! Real-model transcription on the CPU and on the compiled GPU backend.
+//!
+//! Runs when a fast model is installed (see `src/stt/test_models.rs`), skips
+//! with a banner otherwise.
+
+#[path = "../src/stt/test_models.rs"]
+mod test_models;
+
 use std::fs::File;
 use std::io::BufReader;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use test_models::{fast_whisper_model, language_for_model};
 use voicsh::audio::wav::WavAudioSource;
-use voicsh::models::download::{find_any_installed_model, model_path};
-use voicsh::stt::transcriber::Transcriber;
+use voicsh::stt::transcriber::{Transcriber, TranscriptionResult};
 use voicsh::stt::whisper::{WhisperConfig, WhisperTranscriber};
 
-fn find_model() -> Option<PathBuf> {
-    let model_name = find_any_installed_model()?;
-    let path = model_path(&model_name);
-    if path.exists() {
-        Some(path)
-    } else {
-        eprintln!("\n╔══════════════════════════════════════════════════════════════╗");
-        eprintln!("║  NO WHISPER MODEL FOUND — SKIPPING BACKEND TESTS             ║");
-        eprintln!("║                                                              ║");
-        eprintln!("║  Install a model with:                                       ║");
-        eprintln!("║    cargo run -- models install tiny.en                       ║");
-        eprintln!("╚══════════════════════════════════════════════════════════════╝\n");
-        None
-    }
-}
-
-fn language_for_model(path: &Path) -> &'static str {
-    if path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(|s| s.contains(".en"))
-        .unwrap_or(false)
-    {
-        "en"
-    } else {
-        "auto"
-    }
-}
+/// One second of silence at 16 kHz.
+static SILENCE: [i16; 16_000] = [0; 16_000];
 
 fn compiled_backend() -> &'static str {
     if cfg!(feature = "cuda") {
@@ -51,6 +34,14 @@ fn compiled_backend() -> &'static str {
     }
 }
 
+fn label(use_gpu: bool) -> String {
+    if use_gpu {
+        format!("{} GPU", compiled_backend())
+    } else {
+        "CPU".to_string()
+    }
+}
+
 fn load_fixture() -> Vec<i16> {
     let fixture_path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/quick_brown_fox.wav");
@@ -61,246 +52,99 @@ fn load_fixture() -> Vec<i16> {
     wav_source.into_samples()
 }
 
-#[test]
-fn test_cpu_transcribes_known_speech() {
-    let Some(model_path) = find_model() else {
+/// The transcriber for `use_gpu`, loaded once per test process and shared by
+/// the speech and silence tests. `None` when no fast model is installed or the
+/// backend is unavailable.
+fn transcriber(use_gpu: bool) -> Option<&'static WhisperTranscriber> {
+    static CPU: OnceLock<Option<WhisperTranscriber>> = OnceLock::new();
+    static GPU: OnceLock<Option<WhisperTranscriber>> = OnceLock::new();
+    let cell = if use_gpu { &GPU } else { &CPU };
+    cell.get_or_init(|| {
+        let model_path = fast_whisper_model()?;
+        let config = WhisperConfig {
+            language: language_for_model(&model_path).to_string(),
+            model_path: model_path.clone(),
+            threads: Some(4),
+            use_gpu,
+            idle_unload_after: None,
+        };
+        match WhisperTranscriber::new(config) {
+            Ok(t) => {
+                eprintln!("[{}] Model: {}", label(use_gpu), t.model_name());
+                Some(t)
+            }
+            // Only a GPU backend may be legitimately missing on this machine.
+            Err(e) if use_gpu => {
+                eprintln!("[{}] Backend unavailable: {e} — skipping", label(use_gpu));
+                None
+            }
+            Err(e) => panic!("[CPU] Failed to load {model_path:?}: {e}"),
+        }
+    })
+    .as_ref()
+}
+
+fn transcribe(use_gpu: bool, audio: &[i16]) -> Option<TranscriptionResult> {
+    let result = transcriber(use_gpu)?
+        .transcribe(audio)
+        .unwrap_or_else(|e| panic!("[{}] transcription failed: {e}", label(use_gpu)));
+    eprintln!(
+        "[{}] Transcription: \"{}\" (confidence {:.2})",
+        label(use_gpu),
+        result.text,
+        result.confidence
+    );
+    Some(result)
+}
+
+fn assert_known_speech(use_gpu: bool) {
+    let Some(result) = transcribe(use_gpu, &load_fixture()) else {
         return;
     };
-
-    let config = WhisperConfig {
-        model_path: model_path.clone(),
-        language: language_for_model(&model_path).to_string(),
-        threads: Some(4),
-        use_gpu: false,
-        idle_unload_after: None,
-    };
-
-    let transcriber = match WhisperTranscriber::new(config) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("[CPU] Failed to create transcriber: {e} — skipping");
-            return;
-        }
-    };
-
-    eprintln!(
-        "[CPU] Backend: {}, Model: {}",
-        compiled_backend(),
-        transcriber.model_name()
-    );
-
-    let audio = load_fixture();
-    let result = transcriber
-        .transcribe(&audio)
-        .expect("CPU transcription failed");
-
     let text_lower = result.text.to_lowercase();
-    assert!(
-        text_lower.contains("quick"),
-        "Expected 'quick' in transcription, got: {}",
-        result.text
-    );
-    assert!(
-        text_lower.contains("brown"),
-        "Expected 'brown' in transcription, got: {}",
-        result.text
-    );
-    assert!(
-        text_lower.contains("fox"),
-        "Expected 'fox' in transcription, got: {}",
-        result.text
-    );
-    assert!(
-        text_lower.contains("lazy"),
-        "Expected 'lazy' in transcription, got: {}",
-        result.text
-    );
-    assert!(
-        text_lower.contains("dog"),
-        "Expected 'dog' in transcription, got: {}",
-        result.text
-    );
+    for word in ["quick", "brown", "fox", "lazy", "dog"] {
+        assert!(
+            text_lower.contains(word),
+            "Expected '{word}' in transcription, got: {}",
+            result.text
+        );
+    }
     assert!(
         result.confidence > 0.5,
         "Expected confidence > 0.5, got: {}",
         result.confidence
     );
+}
 
-    eprintln!("[CPU] Transcription: \"{}\"", result.text);
-    eprintln!("[CPU] Confidence: {:.2}", result.confidence);
+fn assert_silence(use_gpu: bool) {
+    let Some(result) = transcribe(use_gpu, &SILENCE) else {
+        return;
+    };
+    // Silence should produce empty or very short output
+    assert!(
+        result.text.len() < 50,
+        "Expected short/empty text for silence, got {} chars: {}",
+        result.text.len(),
+        result.text
+    );
+}
+
+#[test]
+fn test_cpu_transcribes_known_speech() {
+    assert_known_speech(false);
 }
 
 #[test]
 fn test_gpu_transcribes_known_speech() {
-    let Some(model_path) = find_model() else {
-        return;
-    };
-
-    let config = WhisperConfig {
-        model_path: model_path.clone(),
-        language: language_for_model(&model_path).to_string(),
-        threads: Some(4),
-        use_gpu: true,
-        idle_unload_after: None,
-    };
-
-    let transcriber = match WhisperTranscriber::new(config) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!(
-                "[{} GPU] Backend unavailable: {e} — skipping",
-                compiled_backend()
-            );
-            return;
-        }
-    };
-
-    eprintln!(
-        "[{} GPU] Model: {}",
-        compiled_backend(),
-        transcriber.model_name()
-    );
-
-    let audio = load_fixture();
-    let result = transcriber
-        .transcribe(&audio)
-        .expect("GPU transcription failed");
-
-    let text_lower = result.text.to_lowercase();
-    assert!(
-        text_lower.contains("quick"),
-        "Expected 'quick' in transcription, got: {}",
-        result.text
-    );
-    assert!(
-        text_lower.contains("brown"),
-        "Expected 'brown' in transcription, got: {}",
-        result.text
-    );
-    assert!(
-        text_lower.contains("fox"),
-        "Expected 'fox' in transcription, got: {}",
-        result.text
-    );
-    assert!(
-        text_lower.contains("lazy"),
-        "Expected 'lazy' in transcription, got: {}",
-        result.text
-    );
-    assert!(
-        text_lower.contains("dog"),
-        "Expected 'dog' in transcription, got: {}",
-        result.text
-    );
-    assert!(
-        result.confidence > 0.5,
-        "Expected confidence > 0.5, got: {}",
-        result.confidence
-    );
-
-    eprintln!(
-        "[{} GPU] Transcription: \"{}\"",
-        compiled_backend(),
-        result.text
-    );
-    eprintln!(
-        "[{} GPU] Confidence: {:.2}",
-        compiled_backend(),
-        result.confidence
-    );
+    assert_known_speech(true);
 }
 
 #[test]
 fn test_cpu_transcribes_silence() {
-    let Some(model_path) = find_model() else {
-        return;
-    };
-
-    let config = WhisperConfig {
-        model_path: model_path.clone(),
-        language: language_for_model(&model_path).to_string(),
-        threads: Some(4),
-        use_gpu: false,
-        idle_unload_after: None,
-    };
-
-    let transcriber = match WhisperTranscriber::new(config) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("[CPU] Failed to create transcriber: {e} — skipping");
-            return;
-        }
-    };
-
-    eprintln!("[CPU] Testing silence transcription");
-
-    // 1 second of silence at 16kHz
-    let silence = vec![0i16; 16000];
-    let result = transcriber
-        .transcribe(&silence)
-        .expect("CPU silence transcription failed");
-
-    eprintln!("[CPU] Silence result: \"{}\"", result.text);
-    eprintln!("[CPU] Confidence: {:.2}", result.confidence);
-
-    // Silence should produce empty or very short output
-    assert!(
-        result.text.len() < 50,
-        "Expected short/empty text for silence, got {} chars: {}",
-        result.text.len(),
-        result.text
-    );
+    assert_silence(false);
 }
 
 #[test]
 fn test_gpu_transcribes_silence() {
-    let Some(model_path) = find_model() else {
-        return;
-    };
-
-    let config = WhisperConfig {
-        model_path: model_path.clone(),
-        language: language_for_model(&model_path).to_string(),
-        threads: Some(4),
-        use_gpu: true,
-        idle_unload_after: None,
-    };
-
-    let transcriber = match WhisperTranscriber::new(config) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!(
-                "[{} GPU] Backend unavailable: {e} — skipping",
-                compiled_backend()
-            );
-            return;
-        }
-    };
-
-    eprintln!("[{} GPU] Testing silence transcription", compiled_backend());
-
-    // 1 second of silence at 16kHz
-    let silence = vec![0i16; 16000];
-    let result = transcriber
-        .transcribe(&silence)
-        .expect("GPU silence transcription failed");
-
-    eprintln!(
-        "[{} GPU] Silence result: \"{}\"",
-        compiled_backend(),
-        result.text
-    );
-    eprintln!(
-        "[{} GPU] Confidence: {:.2}",
-        compiled_backend(),
-        result.confidence
-    );
-
-    // Silence should produce empty or very short output
-    assert!(
-        result.text.len() < 50,
-        "Expected short/empty text for silence, got {} chars: {}",
-        result.text.len(),
-        result.text
-    );
+    assert_silence(true);
 }
