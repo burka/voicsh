@@ -98,14 +98,14 @@ xkeysym = { version = "0.2", optional = true }
 
 [features]
 default = ["full"]
-full = ["whisper", "parakeet", "cpal-audio", "model-download", "cli", "portal"]
+full = ["whisper", "parakeet", "cpal-audio", "model-download", "cli", "portal", "benchmark"]
 whisper = ["whisper-rs"]
 parakeet = ["dep:parakeet-rs", "dep:ort"]
 cpal-audio = ["dep:cpal"]
 model-download = ["dep:reqwest", "dep:sha1", "dep:sha2", "dep:indicatif", "dep:futures-util", "dep:dirs", "dep:hf-hub"]
 cli = ["dep:clap", "dep:clap_complete", "dep:dirs", "dep:humantime", "dep:owo-colors"]
 portal = ["dep:ashpd", "dep:dirs", "dep:xkeysym"]
-benchmark = ["dep:sysinfo", "dep:flate2", "whisper", "model-download", "cli"]
+benchmark = ["dep:sysinfo", "dep:flate2", "dep:tar", "dep:strsim", "dep:icu_normalizer", "dep:icu_properties", "whisper", "model-download", "cli"]
 symspell = ["dep:symspell"]
 error-correction = ["dep:candle-core", "dep:candle-nn", "dep:candle-transformers", "dep:tokenizers", "model-download", "hf-hub/blocking"]
 cuda = ["full", "whisper-rs/cuda"]
@@ -119,6 +119,26 @@ optional = true
 
 [dependencies.flate2]
 version = "1.0"
+optional = true
+
+# FLEURS archives (benchmark)
+[dependencies.tar]
+version = "0.4"
+default-features = false
+optional = true
+
+# WER/CER edit distance (benchmark)
+[dependencies.strsim]
+version = "0.11"
+optional = true
+
+# Scoring normalizer: NFKC and Unicode general categories (benchmark)
+[dependencies.icu_normalizer]
+version = "2"
+optional = true
+
+[dependencies.icu_properties]
+version = "2"
 optional = true
 
 [dev-dependencies]

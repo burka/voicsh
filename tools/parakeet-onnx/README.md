@@ -1,16 +1,15 @@
-# Parakeet TDT → ONNX export and German evaluation
+# Parakeet TDT → ONNX export
 
 Converts Parakeet TDT 0.6B checkpoints published as HF-transformers safetensors
 (`nvidia/parakeet-tdt-0.6b-v3`, its fine-tune `moondream/parakeet-ultra`) into the
 ONNX layout that `parakeet-rs` loads for `ParakeetArchitecture::Tdt`
-(`src/stt/parakeet.rs`), quantizes them to int8 without losing accuracy, and
-measures WER on FLEURS through voicsh's own transcribers.
+(`src/stt/parakeet.rs`) and quantizes them to int8 without losing accuracy.
 
 Nothing here is part of the voicsh build or its quality gate.
 
 ## Safety
 
-Downloaded checkpoints and datasets are untrusted data. Put each download in its own
+Downloaded checkpoints are untrusted data. Put each download in its own
 empty directory, keep these scripts elsewhere, and run Python with `-I`. No pickled
 checkpoint is loaded: the model is built from the NeMo YAML config and filled from
 safetensors.
@@ -56,21 +55,10 @@ $PY $T/compare_onnx.py dl/istupakov-v3/decoder_joint-model.onnx work/v3-fp32/dec
 cmp dl/istupakov-v3/vocab.txt work/v3-fp32/vocab.txt
 ```
 
-## Evaluate (FLEURS German)
+## Evaluate
 
-```bash
-# google/fleurs: data/de_de/test.tsv and data/de_de/audio/test.tar.gz
-$PY $T/prep_fleurs.py dl/fleurs/test.tsv dl/fleurs/test.tar.gz dl/fleurs-wav work/fleurs/pcm16 work/fleurs
-cargo build --release --manifest-path $T/asr-eval/Cargo.toml
-$T/asr-eval/target/release/asr-eval tdt work/ultra-int8 work/fleurs/manifest.tsv work/hyp-ultra-int8.tsv 4 de
-$T/asr-eval/target/release/asr-eval whisper ~/.cache/voicsh/models/ggml-large-v3-turbo.bin \
-  work/fleurs/manifest.tsv work/hyp-whisper.tsv 4 de
-$PY $T/score.py work/fleurs/refs.tsv ultra=work/hyp-ultra-int8.tsv whisper=work/hyp-whisper.tsv --pair=ultra,whisper
-```
-
-`asr-eval` prints RTF, load time and peak RSS. `score.py` documents its normalizer
-and the pitfalls it avoids. Compare systems only on the same clips, with the same
-normalizer: `score.py` scores the intersection of the hypothesis files.
+Add the export to the model catalog and score it with `voicsh benchmark`; see
+[Benchmarking models](../../DEVELOPMENT.md#benchmarking-models).
 
 ## Licensing of exported weights
 
