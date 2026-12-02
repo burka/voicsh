@@ -66,28 +66,108 @@ pub fn install_gnome_extension() -> Result<()> {
 
 /// Uninstall the GNOME Shell extension and systemd user service.
 pub fn uninstall_gnome_extension() -> Result<()> {
-    eprintln!("Stopping and disabling systemd service...");
-    crate::systemd::stop_and_disable()?;
+    eprintln!("Stopping and removing systemd service...");
+    let service_removed = crate::systemd::stop_and_disable()?;
 
-    eprintln!("Disabling GNOME extension...");
+    eprintln!("Removing GNOME extension...");
+    let extension = remove_extension(&SystemRunner, &get_extension_dir()?)?;
 
-    // Disable extension (cleanup/shutdown errors are logged, not fatal)
-    if let Err(e) = Command::new("gnome-extensions")
-        .args(["disable", EXTENSION_UUID])
-        .status()
-    {
-        eprintln!("Warning: Failed to disable extension: {}", e);
-    }
-
-    // Remove extension directory
-    let extension_dir = get_extension_dir()?;
-    if extension_dir.exists() {
-        fs::remove_dir_all(&extension_dir).context("Failed to remove extension directory")?;
-    }
-
-    println!("Service and extension removed. Log out and back in to complete.");
+    let session_is_x11 = std::env::var("XDG_SESSION_TYPE").is_ok_and(|kind| kind == "x11");
+    let uninstall = Uninstall {
+        service_removed,
+        extension,
+    };
+    println!("{}", uninstall.message(session_is_x11));
 
     Ok(())
+}
+
+/// The shell step that reloads extensions. X11 sessions (GNOME 49 and older)
+/// can restart the shell in place; Wayland sessions restart it only by
+/// logging in again.
+fn restart_step(session_is_x11: bool) -> &'static str {
+    if session_is_x11 {
+        "Restart GNOME Shell (Alt+F2, type r, Enter) or log out and back in"
+    } else {
+        "Log out and back in"
+    }
+}
+
+/// What uninstalling did to the extension.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExtensionRemoval {
+    /// Whether an extension directory existed and was deleted.
+    files_removed: bool,
+    /// What the running shell knew before the files were deleted; an
+    /// `Active` extension keeps running until the shell restarts.
+    shell_view: ShellView,
+}
+
+/// Delete the extension directory, recording what the running shell knew
+/// before.
+///
+/// The extension is deliberately neither disabled (`gnome-extensions
+/// disable`) nor dropped from `enabled-extensions`: either would make the
+/// shell take the indicator down silently. Left running, the indicator
+/// notices its deleted files and tells the user that the extension was
+/// uninstalled and how to finish (see `indicatorState` in `extension.js`).
+fn remove_extension(runner: &dyn CommandRunner, extension_dir: &Path) -> Result<ExtensionRemoval> {
+    let shell_view = query_extension(runner);
+    let files_removed = extension_dir.exists();
+    if files_removed {
+        fs::remove_dir_all(extension_dir).with_context(|| {
+            format!(
+                "Failed to remove the extension directory {}. Delete it by hand, then rerun: voicsh uninstall-gnome-extension",
+                extension_dir.display()
+            )
+        })?;
+    }
+    Ok(ExtensionRemoval {
+        files_removed,
+        shell_view,
+    })
+}
+
+/// Outcome of `voicsh uninstall-gnome-extension`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Uninstall {
+    /// Whether a `voicsh.service` unit file was installed and removed.
+    service_removed: bool,
+    extension: ExtensionRemoval,
+}
+
+impl Uninstall {
+    /// What was removed and what stays until GNOME Shell restarts.
+    fn message(&self, session_is_x11: bool) -> String {
+        let service_name = crate::systemd::SERVICE_NAME;
+        let service = if self.service_removed {
+            format!("Stopped and removed {service_name}.")
+        } else {
+            format!("No {service_name} was installed.")
+        };
+        let ExtensionRemoval {
+            files_removed,
+            shell_view,
+        } = &self.extension;
+        let removed = if *files_removed {
+            "Removed the GNOME extension."
+        } else {
+            "No GNOME extension files were found."
+        };
+        let restart = restart_step(session_is_x11);
+        match shell_view {
+            ShellView::Discovered(ExtensionState::Active) => format!(
+                "{service}\n{removed} GNOME Shell keeps running the loaded extension until it restarts, \
+                 so the voicsh indicator stays in the panel, inactive. {restart} to remove it."
+            ),
+            ShellView::Unreachable if *files_removed => format!(
+                "{service}\n{removed} No running GNOME Shell answered from this session. \
+                 A GNOME session that still shows the voicsh indicator keeps it until GNOME Shell \
+                 restarts. {restart} there to remove it."
+            ),
+            _ => format!("{service}\n{removed}"),
+        }
+    }
 }
 
 /// Captured result of an external command.
@@ -202,13 +282,7 @@ enum Activation {
 impl Activation {
     /// The line telling the user what happened and, if needed, what to do next.
     fn message(&self, session_is_x11: bool) -> String {
-        // X11 sessions (GNOME 49 and older) can restart the shell in place;
-        // Wayland sessions restart it only by logging in again.
-        let restart = if session_is_x11 {
-            "Restart GNOME Shell (Alt+F2, type r, Enter) or log out and back in"
-        } else {
-            "Log out and back in"
-        };
+        let restart = restart_step(session_is_x11);
         match self {
             Self::Active => "Panel indicator active.".to_string(),
             Self::AfterShellRestart(RestartReason::NewInstall) => format!(
@@ -1102,5 +1176,125 @@ mod tests {
              panel indicator: GNOME Shell discovers newly installed extensions only when it starts."
         );
         assert_eq!(Activation::Active.message(false), "Panel indicator active.");
+    }
+
+    // --- uninstall ---
+
+    #[test]
+    fn remove_extension_deletes_files_of_running_extension_without_disabling_it() {
+        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let extension_dir = temp_dir.path().join(EXTENSION_UUID);
+        write_extension_files(&extension_dir).expect("install");
+        let runner = FakeRunner::default().on(INFO, vec![info("ACTIVE")]);
+
+        let removal = remove_extension(&runner, &extension_dir).expect("removal should succeed");
+
+        assert_eq!(
+            removal,
+            ExtensionRemoval {
+                files_removed: true,
+                shell_view: ShellView::Discovered(ExtensionState::Active),
+            }
+        );
+        assert!(!extension_dir.exists(), "extension directory must be gone");
+        assert_eq!(
+            runner.calls(),
+            vec![INFO.to_string()],
+            "the shell is only asked; disabling would take the indicator down before it can explain"
+        );
+    }
+
+    #[test]
+    fn remove_extension_without_files_reports_nothing_removed() {
+        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let runner = FakeRunner::default().on(
+            INFO,
+            vec![fail("Extension “voicsh@voic.sh” doesn't exist\n")],
+        );
+
+        let removal = remove_extension(&runner, &temp_dir.path().join(EXTENSION_UUID))
+            .expect("removal should succeed");
+
+        assert_eq!(
+            removal,
+            ExtensionRemoval {
+                files_removed: false,
+                shell_view: ShellView::Undiscovered,
+            }
+        );
+    }
+
+    fn uninstall(service_removed: bool, files_removed: bool, shell_view: ShellView) -> Uninstall {
+        Uninstall {
+            service_removed,
+            extension: ExtensionRemoval {
+                files_removed,
+                shell_view,
+            },
+        }
+    }
+
+    #[test]
+    fn uninstall_of_running_extension_says_indicator_stays_until_shell_restart() {
+        let running = uninstall(true, true, ShellView::Discovered(ExtensionState::Active));
+        assert_eq!(
+            running.message(false),
+            "Stopped and removed voicsh.service.\n\
+             Removed the GNOME extension. GNOME Shell keeps running the loaded extension until it \
+             restarts, so the voicsh indicator stays in the panel, inactive. \
+             Log out and back in to remove it."
+        );
+        assert_eq!(
+            running.message(true),
+            "Stopped and removed voicsh.service.\n\
+             Removed the GNOME extension. GNOME Shell keeps running the loaded extension until it \
+             restarts, so the voicsh indicator stays in the panel, inactive. \
+             Restart GNOME Shell (Alt+F2, type r, Enter) or log out and back in to remove it."
+        );
+    }
+
+    #[test]
+    fn uninstall_of_extension_not_running_needs_no_restart() {
+        for shell_view in [
+            ShellView::Undiscovered,
+            ShellView::Discovered(ExtensionState::Initialized),
+            ShellView::Discovered(ExtensionState::Failed("ERROR".to_string())),
+        ] {
+            assert_eq!(
+                uninstall(true, true, shell_view.clone()).message(false),
+                "Stopped and removed voicsh.service.\nRemoved the GNOME extension.",
+                "shell view: {shell_view:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn uninstall_without_answering_shell_names_the_restart_conditionally() {
+        assert_eq!(
+            uninstall(true, true, ShellView::Unreachable).message(false),
+            "Stopped and removed voicsh.service.\n\
+             Removed the GNOME extension. No running GNOME Shell answered from this session. \
+             A GNOME session that still shows the voicsh indicator keeps it until GNOME Shell \
+             restarts. Log out and back in there to remove it."
+        );
+    }
+
+    #[test]
+    fn uninstall_with_nothing_installed_says_so() {
+        assert_eq!(
+            uninstall(false, false, ShellView::Unreachable).message(false),
+            "No voicsh.service was installed.\nNo GNOME extension files were found."
+        );
+    }
+
+    #[test]
+    fn uninstall_after_files_vanished_still_reports_running_extension() {
+        assert_eq!(
+            uninstall(false, false, ShellView::Discovered(ExtensionState::Active)).message(false),
+            "No voicsh.service was installed.\n\
+             No GNOME extension files were found. GNOME Shell keeps running the loaded extension \
+             until it restarts, so the voicsh indicator stays in the panel, inactive. \
+             Log out and back in to remove it."
+        );
     }
 }

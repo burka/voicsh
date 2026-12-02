@@ -134,6 +134,14 @@ voicsh install-gnome-extension
 
 The install enables the extension and reports either `Panel indicator active.` or the one step left. GNOME Shell scans for extensions only when it starts, and it caches extension code once loaded. Because of that, a first install or a code update needs a GNOME Shell restart: log out and back in, or on X11 press Alt+F2, type `r`, and press Enter. Reinstalling an extension that the shell already knows activates it live.
 
+**Indicator states** (`indicatorState` in `gnome/voicsh@voic.sh/extension.js`):
+
+- **Connected:** the microphone icon shows the recording state.
+- **Daemon unreachable:** a crossed-out microphone. The menu names the command that starts the daemon: `systemctl --user start voicsh.service` when the service is installed, otherwise `voicsh install-service` or `voicsh daemon`. The indicator reconnects on its own once the daemon is back.
+- **Extension uninstalled:** a crossed-out microphone. The menu says that the extension was removed and stays loaded until you log out and back in. This state wins over daemon unreachable.
+
+**Uninstall:** `voicsh uninstall-gnome-extension` stops and removes `voicsh.service` and deletes the extension files. It reports what it removed and whether a GNOME Shell restart is still needed. It does not disable the extension in GNOME's settings: disabling would pull the indicator out of the panel with no explanation. A running shell keeps the loaded extension until it restarts, and until then the indicator stays in its *extension uninstalled* state.
+
 **Indicator not showing?** GNOME has a global kill-switch, `disable-user-extensions`, that keeps *every* user extension inactive. `install-gnome-extension` detects it and prints the fix: `gsettings set org.gnome.shell disable-user-extensions false`, then rerun `voicsh install-gnome-extension`.
 
 **Shell completions:** `voicsh completions bash|zsh|fish` — run `voicsh completions --help` for install paths.
