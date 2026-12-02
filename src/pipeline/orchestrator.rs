@@ -15,7 +15,7 @@ use crate::pipeline::station::StationRunner;
 use crate::pipeline::types::AudioFrame;
 use crate::pipeline::{ChunkerStation, TranscriberStation, VadStation};
 use crate::stt::transcriber::Transcriber;
-use crossbeam_channel::bounded;
+use crossbeam_channel::{Sender, bounded};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -423,14 +423,10 @@ impl Pipeline {
                     audio_sequence.fetch_add(1, Ordering::Relaxed),
                 );
 
-                // Try to send - if channel is full, drop the frame
-                if audio_tx.try_send(frame).is_err() {
-                    // Channel full or disconnected
-                    if !audio_running.load(Ordering::SeqCst) {
-                        break;
-                    }
-                } else {
+                if deliver_frame(&audio_tx, frame, source_is_finite) {
                     frames_sent += 1;
+                } else if !audio_running.load(Ordering::SeqCst) {
+                    break;
                 }
 
                 thread::sleep(poll_interval);
@@ -479,6 +475,20 @@ impl Pipeline {
             threads,
             result_rx: Some(result_rx),
         })
+    }
+}
+
+/// Hands `frame` to the VAD station; returns whether it was delivered.
+///
+/// A finite source (file, pipe) waits for room: it is read faster than it is
+/// transcribed, and dropping a frame would silently cut speech out of the result.
+/// A live microphone never waits: falling behind real time is worse than losing
+/// a frame while the pipeline is backed up.
+fn deliver_frame(audio_tx: &Sender<AudioFrame>, frame: AudioFrame, source_is_finite: bool) -> bool {
+    if source_is_finite {
+        audio_tx.send(frame).is_ok()
+    } else {
+        audio_tx.try_send(frame).is_ok()
     }
 }
 
@@ -570,6 +580,64 @@ mod tests {
 
         fn read_samples(&mut self) -> Result<Vec<i16>> {
             Ok(Vec::new())
+        }
+    }
+
+    fn frame(sequence: u64) -> AudioFrame {
+        AudioFrame::new(vec![0; 4], Instant::now(), sequence)
+    }
+
+    /// A one-slot channel that already holds frame 0, i.e. the VAD station is behind.
+    fn full_audio_channel() -> (Sender<AudioFrame>, crossbeam_channel::Receiver<AudioFrame>) {
+        let (audio_tx, audio_rx) = bounded(1);
+        assert!(deliver_frame(&audio_tx, frame(0), false), "empty slot");
+        (audio_tx, audio_rx)
+    }
+
+    #[test]
+    fn finite_source_waits_for_room_instead_of_dropping_audio() {
+        // A burst through a one-slot channel: the feeder outpaces the drain, as a file
+        // read outpaces transcription. Waiting sends deliver every frame in any thread
+        // interleaving; a dropping send loses frames whenever it finds the slot taken.
+        const BURST: u64 = 100;
+        let (audio_tx, audio_rx) = full_audio_channel();
+        let (feeder_started_tx, feeder_started_rx) = bounded(1);
+        let feeder = thread::spawn(move || {
+            feeder_started_tx
+                .send(())
+                .expect("test thread waits for the feeder");
+            (1..=BURST).all(|sequence| deliver_frame(&audio_tx, frame(sequence), true))
+        });
+
+        // The feeder drops its sender on return, so lost frames end the iteration
+        // early instead of hanging the test.
+        feeder_started_rx.recv().expect("feeder thread started");
+        let received: Vec<u64> = audio_rx.iter().map(|f| f.sequence).collect();
+
+        assert_eq!(received, (0..=BURST).collect::<Vec<_>>());
+        assert!(feeder.join().expect("feeder thread panicked"));
+    }
+
+    #[test]
+    fn live_source_drops_the_frame_when_the_vad_station_is_behind() {
+        let (audio_tx, audio_rx) = full_audio_channel();
+
+        assert!(!deliver_frame(&audio_tx, frame(1), false));
+        drop(audio_tx);
+
+        let received: Vec<u64> = audio_rx.iter().map(|f| f.sequence).collect();
+        assert_eq!(received, vec![0]);
+    }
+
+    #[test]
+    fn delivery_reports_a_closed_pipeline_instead_of_blocking() {
+        for source_is_finite in [true, false] {
+            let (audio_tx, audio_rx) = bounded(1);
+            drop(audio_rx);
+            assert!(
+                !deliver_frame(&audio_tx, frame(0), source_is_finite),
+                "finite={source_is_finite}"
+            );
         }
     }
 
