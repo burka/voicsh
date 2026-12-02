@@ -132,9 +132,9 @@ Config file: `~/.config/voicsh/config.toml`. Environment overrides: `VOICSH_MODE
 voicsh install-gnome-extension
 ```
 
-Log out and back in to load the indicator (GNOME only scans extensions at shell startup).
+The install enables the extension and reports either `Panel indicator active.` or the one step left. GNOME Shell scans for extensions only when it starts, and it caches extension code once loaded. Because of that, a first install or a code update needs a GNOME Shell restart: log out and back in, or on X11 press Alt+F2, type `r`, and press Enter. Reinstalling an extension that the shell already knows activates it live.
 
-**Indicator not showing?** GNOME has a global kill-switch, `disable-user-extensions`, that keeps *every* user extension inactive even after install — `gnome-extensions enable` reports success but nothing loads. `install-gnome-extension` detects this and prints the fix; clear it yourself with `gsettings set org.gnome.shell disable-user-extensions false`, then log back in.
+**Indicator not showing?** GNOME has a global kill-switch, `disable-user-extensions`, that keeps *every* user extension inactive. `install-gnome-extension` detects it and prints the fix: `gsettings set org.gnome.shell disable-user-extensions false`, then rerun `voicsh install-gnome-extension`.
 
 **Shell completions:** `voicsh completions bash|zsh|fish` — run `voicsh completions --help` for install paths.
 

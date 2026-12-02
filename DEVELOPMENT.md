@@ -185,25 +185,14 @@ voicsh respects an explicitly set, reachable `DBUS_SESSION_BUS_ADDRESS` (e.g. fr
 
 ### Real Session (end-to-end testing)
 
-For testing text injection, install the extension in your real session and log out/in:
+For testing text injection, install the extension in your real session:
 
 ```bash
-# Symlink is already set up by dev.sh, just enable in real session:
-gnome-extensions enable voicsh@voic.sh
-# Log out and back in to load the extension
+voicsh install-gnome-extension   # prints whether the indicator is live or which step is left
 ```
 
-Code changes require a session restart (log out/in) due to GJS module caching.
-
-**Indicator never appears after enabling?** Check the global kill-switch — when
-`disable-user-extensions` is `true`, GNOME keeps *all* user extensions inactive
-and `gnome-extensions enable` succeeds silently:
-
-```bash
-gsettings get org.gnome.shell disable-user-extensions   # true → that's the cause
-gsettings set org.gnome.shell disable-user-extensions false
-# Log out and back in
-```
+When the shell needs a restart and why (first install, GJS code caching) is described in [README.md](README.md#shell-integration).
+`gnome-extensions enable` alone fails with "does not exist" for an extension directory created after the shell started.
 
 ## Quality Checks
 
