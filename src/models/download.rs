@@ -16,8 +16,30 @@ use sha2::Sha256;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::UNIX_EPOCH;
+
+/// Bytes received so far of one model download.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DownloadProgress {
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+}
+
+impl DownloadProgress {
+    /// Whole percent done, 0 while the total is unknown, never above 100.
+    pub fn percent(&self) -> u8 {
+        if self.total_bytes == 0 {
+            return 0;
+        }
+        let percent = self.downloaded_bytes.min(self.total_bytes) * 100 / self.total_bytes;
+        u8::try_from(percent).unwrap_or(100)
+    }
+}
+
+/// Receives [`DownloadProgress`] for every received chunk; called from the
+/// download task and from hf-hub's worker threads, so it must be cheap.
+pub type ProgressCallback = Arc<dyn Fn(DownloadProgress) + Send + Sync>;
 
 /// Shared HTTP client — reuses TLS sessions across all requests.
 /// Configured with timeouts and HTTPS-only enforcement.
@@ -205,7 +227,63 @@ fn download_bar(label: &str, total_bytes: u64) -> ProgressBar {
     bar
 }
 
+/// Catalog size in bytes; catalog sizes are rounded up, so never below the real size.
+fn catalog_bytes(size_mb: u32) -> u64 {
+    u64::from(size_mb) * 1_000_000
+}
+
+/// Reports the bytes of the file being downloaded to the terminal bar and the
+/// progress callback, counting `done_before` bytes of earlier files of the
+/// same model against `total_bytes` for the whole model.
+struct DownloadReporter {
+    bar: Option<ProgressBar>,
+    on_progress: Option<ProgressCallback>,
+    done_before: u64,
+    total_bytes: u64,
+}
+
+impl DownloadReporter {
+    /// `file_bytes` received so far of the current file.
+    fn report(&self, file_bytes: u64) {
+        if let Some(bar) = &self.bar {
+            bar.set_position(file_bytes);
+        }
+        if let Some(on_progress) = &self.on_progress {
+            on_progress(DownloadProgress {
+                downloaded_bytes: self.done_before + file_bytes,
+                total_bytes: self.total_bytes,
+            });
+        }
+    }
+}
+
+impl ProgressHandler for DownloadReporter {
+    fn on_progress(&self, event: &ProgressEvent) {
+        let ProgressEvent::Download(event) = event else {
+            return;
+        };
+        match event {
+            DownloadEvent::Start { total_bytes, .. } if *total_bytes > 0 => {
+                if let Some(bar) = &self.bar {
+                    bar.set_length(*total_bytes);
+                }
+            }
+            // One file per download: the largest count is this file's.
+            DownloadEvent::Progress { files } => {
+                if let Some(bytes) = files.iter().map(|file| file.bytes_completed).max() {
+                    self.report(bytes);
+                }
+            }
+            DownloadEvent::AggregateProgress {
+                bytes_completed, ..
+            } => self.report(*bytes_completed),
+            _ => {}
+        }
+    }
+}
+
 /// Core download: fetch url, save to path, verify sha1 and/or sha256 if non-empty.
+#[allow(clippy::too_many_arguments)] // private; every argument is a distinct download property
 async fn download_to_path(
     name: &str,
     url: &str,
@@ -214,6 +292,7 @@ async fn download_to_path(
     size_mb: u32,
     output_path: &Path,
     progress: bool,
+    on_progress: Option<ProgressCallback>,
 ) -> Result<()> {
     // Create models directory if it doesn't exist
     if let Some(parent) = output_path.parent() {
@@ -240,8 +319,16 @@ async fn download_to_path(
         });
     }
 
-    let total_size = response.content_length().unwrap_or(0);
-    let pb = progress.then(|| download_bar(name, total_size));
+    let total_size = response
+        .content_length()
+        .unwrap_or_else(|| catalog_bytes(size_mb));
+    let reporter = DownloadReporter {
+        bar: progress.then(|| download_bar(name, total_size)),
+        on_progress,
+        done_before: 0,
+        total_bytes: total_size,
+    };
+    let mut received: u64 = 0;
 
     // Download with streaming and hash calculation
     let mut sha1_hasher = Sha1::new();
@@ -264,13 +351,12 @@ async fn download_to_path(
         sha1_hasher.update(&chunk);
         sha256_hasher.update(&chunk);
 
-        if let Some(ref pb) = pb {
-            pb.inc(chunk.len() as u64);
-        }
+        received += chunk.len() as u64;
+        reporter.report(received);
     }
 
-    if let Some(pb) = pb {
-        pb.finish_with_message("Downloaded");
+    if let Some(bar) = reporter.bar {
+        bar.finish_with_message("Downloaded");
     }
 
     check_digest(output_path, sha1, hex(&sha1_hasher.finalize()))?;
@@ -281,38 +367,17 @@ async fn download_to_path(
     Ok(())
 }
 
-/// Drives an indicatif bar from hf-hub download events.
-struct DownloadBar(ProgressBar);
-
-impl ProgressHandler for DownloadBar {
-    fn on_progress(&self, event: &ProgressEvent) {
-        let ProgressEvent::Download(event) = event else {
-            return;
-        };
-        match event {
-            DownloadEvent::Start { total_bytes, .. } if *total_bytes > 0 => {
-                self.0.set_length(*total_bytes);
-            }
-            DownloadEvent::Progress { files } => {
-                for file in files {
-                    self.0.set_position(file.bytes_completed);
-                }
-            }
-            DownloadEvent::AggregateProgress {
-                bytes_completed, ..
-            } => self.0.set_position(*bytes_completed),
-            _ => {}
-        }
-    }
-}
-
 /// Download `files` of `snapshot` into the hub cache at `hub_cache`.
+///
+/// Progress counts against the catalog size of all `files`; it reaches the
+/// total after the last file.
 async fn fetch_snapshot_files(
     name: &str,
     snapshot: &HfSnapshot,
     files: &[&ModelFile],
     hub_cache: &Path,
     progress: bool,
+    on_progress: Option<ProgressCallback>,
 ) -> Result<()> {
     let download_error = |e: hf_hub::HFError| VoicshError::ModelDownload {
         message: format!(
@@ -334,17 +399,32 @@ async fn fetch_snapshot_files(
             hub_cache.display()
         );
     }
+    let total_bytes: u64 = files.iter().map(|file| catalog_bytes(file.size_mb)).sum();
+    let mut done_before = 0;
     for file in files {
-        let bar = progress.then(|| download_bar(file.name, u64::from(file.size_mb) * 1_000_000));
+        let reporter = DownloadReporter {
+            bar: progress.then(|| download_bar(file.name, catalog_bytes(file.size_mb))),
+            on_progress: on_progress.clone(),
+            done_before,
+            total_bytes,
+        };
+        let bar = reporter.bar.clone();
         repo.download_file()
             .filename(file.name)
             .revision(snapshot.revision)
-            .maybe_progress(bar.clone().map(DownloadBar))
+            .progress(reporter)
             .send()
             .await
             .map_err(download_error)?;
         if let Some(bar) = bar {
             bar.finish();
+        }
+        done_before += catalog_bytes(file.size_mb);
+        if let Some(on_progress) = &on_progress {
+            on_progress(DownloadProgress {
+                downloaded_bytes: done_before,
+                total_bytes,
+            });
         }
     }
     Ok(())
@@ -360,6 +440,7 @@ async fn install_snapshot(
     hub_cache: &Path,
     stamps: &Path,
     progress: bool,
+    on_progress: Option<ProgressCallback>,
 ) -> Result<PathBuf> {
     let dir = snapshot_dir_in(hub_cache, snapshot);
     let missing = missing_files(&dir, snapshot);
@@ -368,7 +449,7 @@ async fn install_snapshot(
             eprintln!("Found {name} in the Hugging Face cache: {}", dir.display());
         }
     } else {
-        fetch_snapshot_files(name, snapshot, &missing, hub_cache, progress).await?;
+        fetch_snapshot_files(name, snapshot, &missing, hub_cache, progress, on_progress).await?;
     }
     verify_snapshot_with_stamps(name, snapshot, &dir, stamps)?;
     Ok(dir)
@@ -470,6 +551,19 @@ fn verify_snapshot_with_stamps(
 /// - The SHA-1 or SHA-256 checksum doesn't match (if provided in catalog)
 /// - The file cannot be written
 pub async fn download_model(name: &str, progress: bool) -> Result<PathBuf> {
+    download_model_with_callback(name, progress, None).await
+}
+
+/// [`download_model`] that also reports byte progress to `on_progress`
+/// (nothing is reported when the model is already installed).
+///
+/// # Errors
+/// See [`download_model`].
+pub async fn download_model_with_callback(
+    name: &str,
+    progress: bool,
+    on_progress: Option<ProgressCallback>,
+) -> Result<PathBuf> {
     if let Some(info) = get_model(name)
         && let Some(snapshot) = info.snapshot()
     {
@@ -479,6 +573,7 @@ pub async fn download_model(name: &str, progress: bool) -> Result<PathBuf> {
             &hub_cache_dir(),
             &verified_stamps_dir(),
             progress,
+            on_progress,
         )
         .await;
     }
@@ -520,6 +615,7 @@ pub async fn download_model(name: &str, progress: bool) -> Result<PathBuf> {
         info.size_mb,
         &path,
         progress,
+        on_progress,
     )
     .await?;
     if progress {
@@ -568,6 +664,7 @@ pub async fn download_dictionary(lang: &str, progress: bool) -> Result<PathBuf> 
         info.size_kb.div_ceil(1024), // convert KB to MB (round up) for display
         &path,
         progress,
+        None,
     )
     .await?;
     if progress {
@@ -852,6 +949,7 @@ mod tests {
         let hub = tempfile::tempdir().unwrap();
         let stamps = tempfile::tempdir().unwrap();
         let snapshot_dir = seed_hub_cache(hub.path(), &TEST_SNAPSHOT, &[b"abc", b"hello"]);
+        let (on_progress, reported) = recording_callback();
 
         let dir = install_snapshot(
             "test-model",
@@ -859,6 +957,7 @@ mod tests {
             hub.path(),
             stamps.path(),
             false,
+            Some(on_progress),
         )
         .await
         .unwrap();
@@ -867,6 +966,113 @@ mod tests {
         assert_eq!(
             fs::read_to_string(stamps.path().join("test-model")).unwrap(),
             snapshot_fingerprint(&dir, &TEST_SNAPSHOT).unwrap()
+        );
+        assert_eq!(*reported.lock().unwrap(), Vec::new(), "nothing downloaded");
+    }
+
+    // ── Download progress ─────────────────────────────────────────────────
+
+    /// A progress callback and the list it records every report into.
+    fn recording_callback() -> (
+        ProgressCallback,
+        Arc<std::sync::Mutex<Vec<DownloadProgress>>>,
+    ) {
+        let reported = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&reported);
+        let callback: ProgressCallback =
+            Arc::new(move |progress| sink.lock().unwrap().push(progress));
+        (callback, reported)
+    }
+
+    fn progress(downloaded_bytes: u64, total_bytes: u64) -> DownloadProgress {
+        DownloadProgress {
+            downloaded_bytes,
+            total_bytes,
+        }
+    }
+
+    #[test]
+    fn test_download_progress_percent() {
+        let cases = [
+            ("unknown total", progress(500, 0), 0),
+            ("nothing yet", progress(0, 893_000_000), 0),
+            ("rounds down", progress(384_000_000, 893_000_000), 43),
+            ("just below done", progress(999, 1000), 99),
+            ("done", progress(1000, 1000), 100),
+            ("overshoot clamps", progress(1500, 1000), 100),
+            ("huge totals", progress(u64::MAX / 2, u64::MAX / 100), 100),
+        ];
+        for (case, progress, expected) in cases {
+            assert_eq!(progress.percent(), expected, "{case}");
+        }
+    }
+
+    fn file_progress(bytes_completed: u64) -> hf_hub::progress::FileProgress {
+        hf_hub::progress::FileProgress {
+            filename: "model.onnx".to_string(),
+            bytes_completed,
+            total_bytes: 1_000_000,
+            status: hf_hub::progress::FileStatus::InProgress,
+        }
+    }
+
+    #[test]
+    fn test_download_reporter_adds_earlier_files_to_hf_hub_events() {
+        let (on_progress, reported) = recording_callback();
+        let reporter = DownloadReporter {
+            bar: None,
+            on_progress: Some(on_progress),
+            done_before: 1_000_000,
+            total_bytes: 3_000_000,
+        };
+        let events = [
+            DownloadEvent::Start {
+                total_files: 1,
+                total_bytes: 1_000_000,
+            },
+            DownloadEvent::Progress {
+                files: vec![file_progress(250_000)],
+            },
+            DownloadEvent::Progress { files: vec![] },
+            DownloadEvent::AggregateProgress {
+                bytes_completed: 500_000,
+                total_bytes: 1_000_000,
+                bytes_per_sec: None,
+            },
+            DownloadEvent::Complete,
+        ];
+
+        for event in events {
+            reporter.on_progress(&ProgressEvent::Download(event));
+        }
+
+        assert_eq!(
+            *reported.lock().unwrap(),
+            [
+                progress(1_250_000, 3_000_000),
+                progress(1_500_000, 3_000_000)
+            ]
+        );
+    }
+
+    #[test]
+    fn test_download_reporter_drives_bar_and_callback_from_streamed_bytes() {
+        let (on_progress, reported) = recording_callback();
+        let bar = ProgressBar::hidden();
+        let reporter = DownloadReporter {
+            bar: Some(bar.clone()),
+            on_progress: Some(on_progress),
+            done_before: 0,
+            total_bytes: 200,
+        };
+
+        reporter.report(80);
+        reporter.report(200);
+
+        assert_eq!(bar.position(), 200);
+        assert_eq!(
+            *reported.lock().unwrap(),
+            [progress(80, 200), progress(200, 200)]
         );
     }
 
@@ -884,6 +1090,7 @@ mod tests {
             hub.path(),
             stamps.path(),
             false,
+            None,
         )
         .await
         .unwrap_err();

@@ -635,6 +635,7 @@ async fn handle_ipc_command(socket: Option<std::path::PathBuf>, command: Command
                 current,
                 enabled,
                 backend,
+                ..
             } => {
                 let status = if enabled { "enabled" } else { "disabled" };
                 let backend_name = backend.as_deref().unwrap_or("unknown");

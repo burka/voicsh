@@ -350,6 +350,10 @@ pub fn render_event(event: &DaemonEvent) {
             eprint!("\r\x1b[2KModel {model}: {progress}...");
             io::stderr().flush().ok();
         }
+        DaemonEvent::ModelDownloadProgress { model, percent, .. } => {
+            eprint!("\r\x1b[2KModel {model}: downloading {percent}%...");
+            io::stderr().flush().ok();
+        }
         DaemonEvent::ModelLoaded { model } => {
             clear_line();
             eprintln!("{GREEN}Model {model} loaded{RESET}");
@@ -697,6 +701,13 @@ mod tests {
         render_event(&DaemonEvent::ModelLoading {
             model: "base".to_string(),
             progress: "downloading".to_string(),
+        });
+
+        render_event(&DaemonEvent::ModelDownloadProgress {
+            model: "base".to_string(),
+            downloaded_bytes: 50,
+            total_bytes: 100,
+            percent: 50,
         });
 
         render_event(&DaemonEvent::ModelLoaded {

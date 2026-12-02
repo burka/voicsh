@@ -73,7 +73,7 @@ The build script runs preflight checks and will panic with specific guidance bef
 
 Tested is always only everything (`full`), and the default install is everything: `default = ["full"]`, and the gate in [CLAUDE.md](CLAUDE.md#commands-before-every-commit) and the `check` job in `.github/workflows/ci.yml` build, lint and test that set. Every feature stays individually switchable; the reduced `--no-default-features` jobs are cheap compile guards, not a second supported configuration.
 
-Error correction (`error-correction`, `symspell`) is experimental and not part of `full`. Opt in with `cargo build --features error-correction,symspell`; its CI job may fail without failing the build.
+Error correction (`error-correction`, `symspell`) is experimental and not part of `full`. Opt in with `cargo build --features error-correction,symspell`; its CI job may fail without failing the build. Without the configured backend compiled in, the daemon answers `list_correction_models` with `supported: false` and the GNOME extension hides its Correction menu.
 
 ### Parakeet backend
 

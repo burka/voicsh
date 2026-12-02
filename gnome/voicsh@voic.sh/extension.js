@@ -42,8 +42,15 @@ export default class VoicshExtension extends Extension {
             y_align: Clutter.ActorAlign.CENTER,
         });
         this._langLabel.visible = false;
+        // Model download percentage, visible only while a download runs
+        this._progressLabel = new St.Label({
+            style_class: 'voicsh-lang-label',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        this._progressLabel.visible = false;
         box.add_child(this._icon);
         box.add_child(this._langLabel);
+        box.add_child(this._progressLabel);
         this._indicator.add_child(box);
 
         // State
@@ -56,6 +63,7 @@ export default class VoicshExtension extends Extension {
         this._lastIsSpeech = false;
         this._modelLoading = false;
         this._modelLoadProgress = null;
+        this._downloadPercent = null;
         this._followConnection = null;
         this._followReader = null;
         this._followCancellable = null;
@@ -122,7 +130,9 @@ export default class VoicshExtension extends Extension {
         this._modelMenu = new PopupMenu.PopupSubMenuMenuItem('Model: —');
         this._indicator.menu.addMenuItem(this._modelMenu);
 
+        // Hidden until the daemon reports a compiled-in correction backend
         this._correctionMenu = new PopupMenu.PopupSubMenuMenuItem('Correction: off');
+        this._correctionMenu.visible = false;
         this._indicator.menu.addMenuItem(this._correctionMenu);
 
         this._indicator.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
@@ -139,6 +149,7 @@ export default class VoicshExtension extends Extension {
             if (isOpen) {
                 this._populateLanguageMenu();
                 this._populateModelMenu();
+                this._populateCorrectionMenu();
                 if (this._recording) {
                     this._updateLevelBar();
                 }
@@ -244,6 +255,7 @@ export default class VoicshExtension extends Extension {
 
                     this._connected = true;
                     this._updateUi();
+                    this._populateCorrectionMenu();
 
                     this._readFollowLine();
                 } catch (e) {
@@ -299,22 +311,38 @@ export default class VoicshExtension extends Extension {
             case 'config_changed':
                 if (event.key === 'language' && event.value) this._language = event.value;
                 if (event.key === 'model' && event.value) this._modelName = event.value;
+                if (event.key === 'error_correction' || event.key === 'correction_model') {
+                    this._populateCorrectionMenu();
+                }
                 this._updateUi();
                 break;
             case 'model_loading':
                 this._modelLoading = true;
-                this._modelLoadProgress = event.progress;
+                this._modelLoadProgress = `${event.progress}...`;
                 this._updateModelMenu();
                 break;
-            case 'model_loaded':
-                this._modelLoading = false;
+            case 'model_download_progress':
+                this._modelLoading = true;
+                this._downloadPercent = event.percent;
+                this._modelLoadProgress = `downloading ${event.percent}%`;
+                this._updateModelMenu();
+                this._updateDownloadLabel();
+                break;
+            case 'model_loaded': {
+                const downloaded = this._downloadPercent !== null;
+                this._finishModelLoad();
                 this._modelName = event.model;
-                this._updateModelMenu();
                 this._updateUi();
+                if (downloaded) {
+                    Main.notify('voicsh', `Model ${event.model} downloaded and ready to use.`);
+                }
                 break;
+            }
             case 'model_load_failed':
-                this._modelLoading = false;
-                this._updateModelMenu();
+                this._finishModelLoad();
+                this._updateUi();
+                // The daemon's error text names the next step (retry or reinstall)
+                Main.notify(`voicsh: model ${event.model} unavailable`, event.error);
                 break;
             case 'daemon_info':
                 this._binaryPath = event.binary_path || null;
@@ -366,6 +394,8 @@ export default class VoicshExtension extends Extension {
         this._language = null;
         this._binaryPath = null;
         this._daemonVersion = null;
+        this._finishModelLoad();
+        if (this._indicator) this._correctionMenu.visible = false;
         this._updateUi();
     }
 
@@ -412,6 +442,7 @@ export default class VoicshExtension extends Extension {
         const langLabel = this._language === 'auto' ? 'Auto' : (this._language || '—').toUpperCase();
         this._languageMenu.label.text = `Language: ${langLabel}`;
         this._updateModelMenu();
+        this._updateDownloadLabel();
         this._updateVersionLabel();
     }
 
@@ -419,11 +450,27 @@ export default class VoicshExtension extends Extension {
         if (!this._modelMenu) return;
 
         if (this._modelLoading) {
-            const progress = this._modelLoadProgress ? ` (${this._modelLoadProgress})` : '';
-            this._modelMenu.label.text = `Model: loading...${progress}`;
+            this._modelMenu.label.text = `Model: ${this._modelLoadProgress || 'loading...'}`;
         } else {
             this._modelMenu.label.text = `Model: ${this._modelName || '—'}`;
         }
+    }
+
+    _updateDownloadLabel() {
+        if (!this._progressLabel) return;
+        if (this._downloadPercent === null) {
+            this._progressLabel.visible = false;
+        } else {
+            this._progressLabel.text = `${this._downloadPercent}%`;
+            this._progressLabel.visible = true;
+        }
+    }
+
+    /** Leave the loading state after a model load finished, failed or the daemon went away. */
+    _finishModelLoad() {
+        this._modelLoading = false;
+        this._modelLoadProgress = null;
+        this._downloadPercent = null;
     }
 
     _updateLevelBar() {
@@ -483,7 +530,7 @@ export default class VoicshExtension extends Extension {
             this._languageMenu.menu.removeAll();
 
             for (const lang of response.languages) {
-                const label = lang === 'auto' ? 'Auto-detect' : lang.toUpperCase();
+                const label = lang === 'auto' ? 'Auto-detect (less precise)' : lang.toUpperCase();
                 const item = new PopupMenu.PopupMenuItem(label);
                 if (lang === response.current) {
                     item.setOrnament(PopupMenu.Ornament.CHECK);
@@ -533,7 +580,8 @@ export default class VoicshExtension extends Extension {
             });
             this._modelMenu.menu.addMenuItem(toggleItem);
 
-            this._modelMenu.label.text = `Model: ${response.current}`;
+            this._modelName = response.current;
+            this._updateModelMenu();
         } catch (e) {
             // Keep existing label
         }
@@ -542,9 +590,11 @@ export default class VoicshExtension extends Extension {
     async _populateCorrectionMenu() {
         try {
             const response = await this._ipcRequest({ type: 'list_correction_models' });
-            if (response?.type !== 'correction_models') return;
+            if (response?.type !== 'correction_models' || !this._indicator) return;
 
+            this._correctionMenu.visible = response.supported === true;
             this._correctionMenu.menu.removeAll();
+            if (!this._correctionMenu.visible) return;
             this._errorCorrectionEnabled = response.enabled;
             this._correctionModel = response.current;
 
@@ -575,10 +625,6 @@ export default class VoicshExtension extends Extension {
 
             // Update parent label
             this._updateCorrectionMenuLabel();
-
-            const CORRECTABLE_LANGUAGES = ['de', 'en', 'es', 'fr', 'he', 'it', 'ru'];
-            const isCorrectable = !this._language || this._language === 'auto' || CORRECTABLE_LANGUAGES.includes(this._language);
-            this._correctionMenu.setSensitive(isCorrectable);
         } catch (e) {
             console.debug(`voicsh: failed to populate correction menu: ${e.message}`);
         }

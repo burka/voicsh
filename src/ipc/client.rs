@@ -230,6 +230,7 @@ mod tests {
                     current: "flan-t5-base".to_string(),
                     enabled: false,
                     backend: Some("symspell".to_string()),
+                    supported: true,
                 },
             }
         }
