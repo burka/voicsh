@@ -12,9 +12,46 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
 
 const SOCKET_NAME = 'voicsh.sock';
-const ICON_DISCONNECTED = 'microphone-sensitivity-muted-symbolic';
+const SERVICE_NAME = 'voicsh.service';
+const ICON_OFFLINE = 'microphone-disabled-symbolic';
 const ICON_IDLE = 'microphone-sensitivity-high-symbolic';
 const ICON_RECORDING = 'audio-input-microphone-symbolic';
+
+/** What the indicator shows; `indicatorState` is the only place deciding it. */
+const IndicatorState = Object.freeze({
+    CONNECTED: 'connected',
+    SERVER_MISSING: 'server-missing',
+    EXTENSION_REMOVED: 'extension-removed',
+});
+
+/**
+ * A removed extension wins over an unreachable daemon: GNOME Shell keeps
+ * running the deleted extension until it restarts, so starting the daemon
+ * would not help.
+ */
+function indicatorState({ extensionInstalled, connected }) {
+    if (!extensionInstalled) return IndicatorState.EXTENSION_REMOVED;
+    return connected ? IndicatorState.CONNECTED : IndicatorState.SERVER_MISSING;
+}
+
+/** Menu text explaining `state` and the next step; `null` when all is well. */
+function statusMessage(state, serviceInstalled) {
+    switch (state) {
+    case IndicatorState.EXTENSION_REMOVED:
+        return 'voicsh GNOME extension uninstalled.\n' +
+            'GNOME Shell keeps it loaded until you log out and back in.';
+    case IndicatorState.SERVER_MISSING:
+        return serviceInstalled
+            ? 'voicsh daemon not reachable.\n' +
+                `Start it: systemctl --user start ${SERVICE_NAME}\n` +
+                `Why it stopped: systemctl --user status ${SERVICE_NAME}`
+            : 'voicsh daemon not reachable.\n' +
+                'Install and start it: voicsh install-service\n' +
+                'Or run it in a terminal: voicsh daemon';
+    default:
+        return null;
+    }
+}
 
 const FOCUSED_WINDOW_IFACE = `
 <node>
@@ -34,7 +71,7 @@ export default class VoicshExtension extends Extension {
         // Icon + language label
         const box = new St.BoxLayout({ style_class: 'panel-status-menu-box' });
         this._icon = new St.Icon({
-            icon_name: ICON_DISCONNECTED,
+            icon_name: ICON_OFFLINE,
             style_class: 'system-status-icon',
         });
         this._langLabel = new St.Label({
@@ -73,15 +110,42 @@ export default class VoicshExtension extends Extension {
         this._pulseId = null;
         this._showQuantized = false;
         this._daemonVersion = null;
+        // Gone once the extension is uninstalled while this code still runs
+        this._metadataFile = this.dir.get_child('metadata.json');
 
         // Settings (needed before menu for shortcut label, and before keybinding)
         this._settings = this.getSettings();
 
-        // Menu items
+        // Refresh the state before the menu's separators pick their visibility,
+        // which they do on this same signal; then populate the submenus.
+        this._indicator.menu.connect('open-state-changed', (menu, isOpen) => {
+            if (isOpen) {
+                this._updateUi();
+                this._populateLanguageMenu();
+                this._populateModelMenu();
+                this._populateCorrectionMenu();
+                if (this._recording) {
+                    this._updateLevelBar();
+                }
+            }
+        });
+
+        // Status: why the indicator is offline and what to do; hidden while connected.
+        // The menu hides separators next to hidden items.
+        this._statusItem = new PopupMenu.PopupBaseMenuItem({ reactive: false });
+        this._statusLabel = new St.Label({ style_class: 'voicsh-status-label' });
+        this._statusItem.add_child(this._statusLabel);
+        this._indicator.menu.addMenuItem(this._statusItem);
+        this._indicator.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+
+        // Daemon controls; hidden once the extension is uninstalled
+        this._controlsSection = new PopupMenu.PopupMenuSection();
+        this._indicator.menu.addMenuItem(this._controlsSection);
+
         const shortcutLabel = this._formatToggleLabel();
         this._toggleItem = new PopupMenu.PopupMenuItem(shortcutLabel);
         this._toggleItem.connect('activate', () => this._sendCommand('toggle'));
-        this._indicator.menu.addMenuItem(this._toggleItem);
+        this._controlsSection.addMenuItem(this._toggleItem);
 
         // Level bar (only visible when recording and menu is open)
         this._levelBarItem = new PopupMenu.PopupBaseMenuItem({ reactive: false });
@@ -91,16 +155,16 @@ export default class VoicshExtension extends Extension {
         this._levelBox.add_child(this._levelFill);
         this._levelBox.add_child(this._thresholdMarker);
         this._levelBarItem.add_child(this._levelBox);
-        this._indicator.menu.addMenuItem(this._levelBarItem);
+        this._controlsSection.addMenuItem(this._levelBarItem);
         this._levelBarItem.visible = false;
 
-        this._indicator.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        this._controlsSection.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
         this._restartItem = new PopupMenu.PopupMenuItem('Restart Daemon');
         this._restartItem.connect('activate', () => {
-            GLib.spawn_command_line_async('systemctl --user restart voicsh.service');
+            GLib.spawn_command_line_async(`systemctl --user restart ${SERVICE_NAME}`);
         });
-        this._indicator.menu.addMenuItem(this._restartItem);
+        this._controlsSection.addMenuItem(this._restartItem);
 
         this._debugItem = new PopupMenu.PopupMenuItem('Open Debug Log');
         this._debugItem.connect('activate', () => {
@@ -122,18 +186,18 @@ export default class VoicshExtension extends Extension {
                 }
             }
         });
-        this._indicator.menu.addMenuItem(this._debugItem);
+        this._controlsSection.addMenuItem(this._debugItem);
 
         this._languageMenu = new PopupMenu.PopupSubMenuMenuItem('Language: —');
-        this._indicator.menu.addMenuItem(this._languageMenu);
+        this._controlsSection.addMenuItem(this._languageMenu);
 
         this._modelMenu = new PopupMenu.PopupSubMenuMenuItem('Model: —');
-        this._indicator.menu.addMenuItem(this._modelMenu);
+        this._controlsSection.addMenuItem(this._modelMenu);
 
         // Hidden until the daemon reports a compiled-in correction backend
         this._correctionMenu = new PopupMenu.PopupSubMenuMenuItem('Correction: off');
         this._correctionMenu.visible = false;
-        this._indicator.menu.addMenuItem(this._correctionMenu);
+        this._controlsSection.addMenuItem(this._correctionMenu);
 
         this._indicator.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
         this._versionItem = new PopupMenu.PopupBaseMenuItem({ reactive: false });
@@ -144,17 +208,11 @@ export default class VoicshExtension extends Extension {
         // Add to panel
         Main.panel.addToStatusArea('voicsh', this._indicator);
 
-        // Populate menus on open
-        this._indicator.menu.connect('open-state-changed', (menu, isOpen) => {
-            if (isOpen) {
-                this._populateLanguageMenu();
-                this._populateModelMenu();
-                this._populateCorrectionMenu();
-                if (this._recording) {
-                    this._updateLevelBar();
-                }
-            }
-        });
+        // GNOME Shell keeps running this code after `voicsh uninstall-gnome-extension`
+        // deletes the files; watch for that so the indicator can say so.
+        this._metadataMonitor = this._metadataFile.monitor_file(Gio.FileMonitorFlags.NONE, null);
+        this._metadataMonitor.connect('changed', () => this._updateUi());
+        this._updateUi();
 
         // Keybinding
         Main.wm.addKeybinding(
@@ -186,6 +244,11 @@ export default class VoicshExtension extends Extension {
     disable() {
         this._closeFollow();
 
+        if (this._metadataMonitor) {
+            this._metadataMonitor.cancel();
+            this._metadataMonitor = null;
+        }
+
         if (this._reconnectId) {
             GLib.source_remove(this._reconnectId);
             this._reconnectId = null;
@@ -206,6 +269,7 @@ export default class VoicshExtension extends Extension {
         }
 
         this._settings = null;
+        this._metadataFile = null;
     }
 
     _getSocketPath() {
@@ -402,14 +466,24 @@ export default class VoicshExtension extends Extension {
     _updateUi() {
         if (!this._indicator) return;
 
+        const state = indicatorState({
+            extensionInstalled: this._metadataFile.query_exists(null),
+            connected: this._connected,
+        });
+        const message = statusMessage(state, this._serviceInstalled());
+        this._statusLabel.text = message ?? '';
+        this._statusItem.visible = message !== null;
+        this._controlsSection.actor.visible = state !== IndicatorState.EXTENSION_REMOVED;
+
         // Remove old style classes
         this._indicator.remove_style_class_name('voicsh-recording');
         this._indicator.remove_style_class_name('voicsh-disconnected');
 
-        if (!this._connected) {
-            this._icon.icon_name = ICON_DISCONNECTED;
+        if (state !== IndicatorState.CONNECTED) {
+            this._icon.icon_name = ICON_OFFLINE;
             this._indicator.add_style_class_name('voicsh-disconnected');
             this._toggleItem.setSensitive(false);
+            this._levelBarItem.visible = false;
             this._stopPulse();
         } else if (this._recording) {
             this._icon.icon_name = ICON_RECORDING;
@@ -444,6 +518,14 @@ export default class VoicshExtension extends Extension {
         this._updateModelMenu();
         this._updateDownloadLabel();
         this._updateVersionLabel();
+    }
+
+    /** Whether `voicsh install-service` has written the systemd user unit. */
+    _serviceInstalled() {
+        const unitPath = GLib.build_filenamev([
+            GLib.get_user_config_dir(), 'systemd', 'user', SERVICE_NAME,
+        ]);
+        return GLib.file_test(unitPath, GLib.FileTest.EXISTS);
     }
 
     _updateModelMenu() {

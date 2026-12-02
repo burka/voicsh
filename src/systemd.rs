@@ -5,7 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
-const SERVICE_NAME: &str = "voicsh.service";
+pub const SERVICE_NAME: &str = "voicsh.service";
 
 /// Install systemd user service and activate it (start or restart).
 ///
@@ -70,11 +70,12 @@ WantedBy=default.target
     Ok(())
 }
 
-/// Stop, disable, and remove systemd user service.
+/// Stop, disable, and remove systemd user service. Returns whether a unit
+/// file was installed and has been removed.
 ///
 /// Best-effort cleanup: stop and disable failures are logged but don't halt removal.
 /// Reload failure is fatal (indicates systemd communication problem).
-pub fn stop_and_disable() -> Result<()> {
+pub fn stop_and_disable() -> Result<bool> {
     // Stop service (cleanup — warn on failure, don't bail)
     warn_systemctl(&["stop", SERVICE_NAME], "stop service");
 
@@ -84,14 +85,15 @@ pub fn stop_and_disable() -> Result<()> {
     // Remove service file
     let systemd_dir = service_dir()?;
     let service_path = systemd_dir.join(SERVICE_NAME);
-    if service_path.exists() {
+    let installed = service_path.exists();
+    if installed {
         fs::remove_file(&service_path).context("Failed to remove service file")?;
     }
 
     // Reload systemd (fatal — indicates communication problem)
     run_systemctl(&["daemon-reload"], "daemon-reload")?;
 
-    Ok(())
+    Ok(installed)
 }
 
 /// Run `systemctl --user <args>` and fail if the command exits non-zero.
