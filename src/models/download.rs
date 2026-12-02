@@ -177,6 +177,7 @@ pub(crate) struct DownloadReporter {
 
 impl DownloadReporter {
     /// Drives only the terminal `bar` from hf-hub events of a single-file download.
+    #[cfg(feature = "benchmark")]
     pub(crate) fn for_bar(bar: ProgressBar) -> Self {
         Self {
             bar: Some(bar),
@@ -1018,6 +1019,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "benchmark")]
     #[test]
     fn test_download_reporter_for_bar_drives_bar_from_hf_hub_events() {
         let bar = ProgressBar::hidden();
