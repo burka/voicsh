@@ -122,41 +122,41 @@ fn warn_systemctl(args: &[&str], action: &str) {
 ///
 /// Checks XDG_CONFIG_HOME first, falls back to HOME/.config.
 fn service_dir() -> Result<PathBuf> {
-    if let Ok(config_home) = std::env::var("XDG_CONFIG_HOME") {
+    service_dir_from(|key| std::env::var(key).ok())
+}
+
+/// [`service_dir`] reading environment variables through `env`.
+fn service_dir_from(env: impl Fn(&str) -> Option<String>) -> Result<PathBuf> {
+    if let Some(config_home) = env("XDG_CONFIG_HOME") {
         Ok(PathBuf::from(config_home).join("systemd/user"))
-    } else if let Ok(home) = std::env::var("HOME") {
+    } else if let Some(home) = env("HOME") {
         Ok(PathBuf::from(home).join(".config/systemd/user"))
     } else {
-        anyhow::bail!("Could not determine user config directory (HOME or XDG_CONFIG_HOME)")
+        anyhow::bail!("Could not determine user config directory: set HOME or XDG_CONFIG_HOME")
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
 
-    /// Serializes all tests that mutate environment variables.
-    ///
-    /// Environment variables are process-global. Without serialization, concurrent tests
-    /// that set/remove XDG_CONFIG_HOME or HOME will race and produce non-deterministic results.
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    /// Looks variables up in `vars` instead of the process environment, so
+    /// tests never mutate process-global state.
+    fn env_of<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |key| {
+            vars.iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.to_string())
+        }
+    }
 
     /// Test that service_dir uses XDG_CONFIG_HOME when set.
     #[test]
     fn service_dir_uses_xdg_config_home() {
-        let _guard = ENV_LOCK.lock().expect("ENV_LOCK poisoned");
-
-        let prev_xdg = std::env::var("XDG_CONFIG_HOME").ok();
-        crate::sys::set_env("XDG_CONFIG_HOME", "/custom/config");
-
-        let result = service_dir();
-
-        // Restore env state before asserting to ensure cleanup on panic.
-        match prev_xdg {
-            Some(v) => crate::sys::set_env("XDG_CONFIG_HOME", &v),
-            None => crate::sys::remove_env("XDG_CONFIG_HOME"),
-        }
+        let result = service_dir_from(env_of(&[
+            ("XDG_CONFIG_HOME", "/custom/config"),
+            ("HOME", "/home/testuser"),
+        ]));
 
         let path = result.expect("service_dir should succeed when XDG_CONFIG_HOME is set");
         assert_eq!(
@@ -169,24 +169,7 @@ mod tests {
     /// Test that service_dir falls back to HOME/.config when XDG_CONFIG_HOME is absent.
     #[test]
     fn service_dir_falls_back_to_home() {
-        let _guard = ENV_LOCK.lock().expect("ENV_LOCK poisoned");
-
-        let prev_xdg = std::env::var("XDG_CONFIG_HOME").ok();
-        let prev_home = std::env::var("HOME").ok();
-
-        crate::sys::remove_env("XDG_CONFIG_HOME");
-        crate::sys::set_env("HOME", "/home/testuser");
-
-        let result = service_dir();
-
-        match prev_xdg {
-            Some(v) => crate::sys::set_env("XDG_CONFIG_HOME", &v),
-            None => crate::sys::remove_env("XDG_CONFIG_HOME"),
-        }
-        match prev_home {
-            Some(v) => crate::sys::set_env("HOME", &v),
-            None => crate::sys::remove_env("HOME"),
-        }
+        let result = service_dir_from(env_of(&[("HOME", "/home/testuser")]));
 
         let path = result.expect("service_dir should succeed when HOME is set");
         assert_eq!(
@@ -199,24 +182,7 @@ mod tests {
     /// Test that service_dir returns an error when neither XDG_CONFIG_HOME nor HOME is set.
     #[test]
     fn service_dir_errors_without_home_or_xdg() {
-        let _guard = ENV_LOCK.lock().expect("ENV_LOCK poisoned");
-
-        let prev_xdg = std::env::var("XDG_CONFIG_HOME").ok();
-        let prev_home = std::env::var("HOME").ok();
-
-        crate::sys::remove_env("XDG_CONFIG_HOME");
-        crate::sys::remove_env("HOME");
-
-        let result = service_dir();
-
-        match prev_xdg {
-            Some(v) => crate::sys::set_env("XDG_CONFIG_HOME", &v),
-            None => crate::sys::remove_env("XDG_CONFIG_HOME"),
-        }
-        match prev_home {
-            Some(v) => crate::sys::set_env("HOME", &v),
-            None => crate::sys::remove_env("HOME"),
-        }
+        let result = service_dir_from(env_of(&[]));
 
         let err = result.expect_err("service_dir should fail without HOME or XDG_CONFIG_HOME");
         let msg = err.to_string();
