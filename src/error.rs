@@ -67,9 +67,14 @@ pub enum VoicshError {
 
     // Checksum / integrity errors
     #[error(
-        "Checksum mismatch — expected {expected}, got {actual}; the downloaded file has been removed"
+        "Checksum mismatch for {file}: expected {expected}, got {actual}. \
+         The corrupt file was removed; run the command again to download it fresh."
     )]
-    ChecksumMismatch { expected: String, actual: String },
+    ChecksumMismatch {
+        file: String,
+        expected: String,
+        actual: String,
+    },
 
     // Config serialization errors
     #[error("Failed to serialize configuration: {message}")]
@@ -292,12 +297,14 @@ mod tests {
     #[test]
     fn test_checksum_mismatch_display() {
         let error = VoicshError::ChecksumMismatch {
+            file: "/cache/model.bin".to_string(),
             expected: "abc123".to_string(),
             actual: "def456".to_string(),
         };
         assert_eq!(
             error.to_string(),
-            "Checksum mismatch — expected abc123, got def456; the downloaded file has been removed"
+            "Checksum mismatch for /cache/model.bin: expected abc123, got def456. \
+             The corrupt file was removed; run the command again to download it fresh."
         );
     }
 

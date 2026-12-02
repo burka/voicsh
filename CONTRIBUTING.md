@@ -46,25 +46,7 @@ The transcription pipeline (VAD, chunking, Whisper parameters) has plenty of roo
 
 ### Code contributions
 
-PRs are welcome. Before submitting:
-
-```bash
-cargo fmt
-cargo clippy --lib --no-default-features --features cli,portal,model-download -- -D warnings
-cargo build  --lib --no-default-features --features cli,portal,model-download
-cargo test   --lib --no-default-features --features cli,portal,model-download
-cargo test   --lib --no-default-features --features portal
-cargo test   --lib --no-default-features
-```
-
-If you have ALSA headers and cmake installed, also run the full build:
-
-```bash
-cargo fmt
-cargo clippy -- -D warnings
-cargo build
-cargo test
-```
+PRs are welcome. Before submitting, run the commands in [CLAUDE.md](CLAUDE.md#commands-before-every-commit).
 
 Quality bar: **0 errors, 0 warnings, 0 test failures.** See [CLAUDE.md](CLAUDE.md) for the full set of rules.
 

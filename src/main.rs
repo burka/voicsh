@@ -704,7 +704,7 @@ async fn handle_benchmark_command(
         BenchmarkReport, ResourceMonitor, SystemInfo, benchmark_model, compute_default_threads,
         load_wav_file, print_guidance, print_json_report, print_results,
     };
-    use voicsh::models::download::{list_installed_models, model_path};
+    use voicsh::models::download::list_installed_models;
 
     // Determine audio file
     let wav_file = if let Some(path) = audio {
@@ -777,10 +777,7 @@ async fn handle_benchmark_command(
     let mut results = Vec::new();
 
     for model_name in &model_list {
-        // Check if model exists
-        let model_exists = model_path(model_name).exists();
-
-        if !model_exists {
+        if !is_model_installed(model_name) {
             if no_download {
                 eprintln!(
                     "Skipping {}: model not installed (--no-download)",

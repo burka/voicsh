@@ -13,8 +13,9 @@ cargo test --lib --no-default-features --features portal
 cargo test --lib --no-default-features
 ```
 
-> `default = ["full"]` pulls in `cpal-audio` (ALSA) and `whisper` (cmake).
-> If ALSA/cmake are unavailable (CI, containers, remote agents), use this reduced set:
+> The full set above is the gate (policy: [DEVELOPMENT.md](DEVELOPMENT.md#feature-policy)).
+> `default = ["full"]` needs ALSA headers and cmake. Where they are unavailable (containers, remote agents),
+> run this reduced set as a stopgap and leave the full gate to CI:
 > ```bash
 > cargo fmt
 > cargo clippy --lib --no-default-features --features cli,portal,model-download -- -D warnings

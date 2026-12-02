@@ -4,7 +4,7 @@
 //! Parakeet TDT and Nemotron snapshot models load with ONNX Runtime when the
 //! `parakeet` feature is enabled.
 
-use crate::error::{Result, VoicshError};
+use crate::error::Result;
 use crate::models::catalog::{HfSnapshot, ModelBackend, get_model};
 use crate::stt::transcriber::Transcriber;
 use crate::stt::whisper::{WhisperConfig, WhisperTranscriber};
@@ -81,16 +81,7 @@ fn open_parakeet(
 ) -> Result<Arc<dyn Transcriber>> {
     use crate::stt::parakeet::{ParakeetConfig, ParakeetTranscriber};
 
-    if let Some(missing) = missing_snapshot_file(snapshot, &model_dir) {
-        return Err(VoicshError::Transcription {
-            message: format!(
-                "Model '{model_name}' is incomplete: {} is missing.\n\
-                 Reinstall it: rm -r {} && voicsh models install {model_name}",
-                missing.display(),
-                model_dir.display()
-            ),
-        });
-    }
+    crate::models::download::verify_snapshot(model_name, snapshot, &model_dir)?;
     Ok(Arc::new(ParakeetTranscriber::new(ParakeetConfig {
         architecture,
         model_dir,
@@ -108,7 +99,7 @@ fn open_parakeet(
     _model_dir: PathBuf,
     _settings: &TranscriberSettings,
 ) -> Result<Arc<dyn Transcriber>> {
-    Err(VoicshError::Transcription {
+    Err(crate::error::VoicshError::Transcription {
         message: format!(
             "Model '{model_name}' needs the ONNX Runtime backend, but this voicsh was built without it.\n\
              Rebuild with: cargo install voicsh --features parakeet\n\
@@ -117,19 +108,10 @@ fn open_parakeet(
     })
 }
 
-/// First file of `snapshot` absent from `model_dir`, if any.
-#[cfg(feature = "parakeet")]
-fn missing_snapshot_file(snapshot: &HfSnapshot, model_dir: &std::path::Path) -> Option<PathBuf> {
-    snapshot
-        .files
-        .iter()
-        .map(|file| model_dir.join(file.name))
-        .find(|path| !path.is_file())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::VoicshError;
 
     const PARAKEET_TDT: &str = "parakeet-tdt-0.6b-v3";
 
@@ -141,6 +123,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(feature = "parakeet"))]
     fn error_message(result: Result<Arc<dyn Transcriber>>) -> String {
         match result {
             Ok(transcriber) => panic!("expected an error, loaded {}", transcriber.model_name()),
@@ -197,32 +180,17 @@ mod tests {
         std::fs::create_dir(&model_dir).unwrap();
         std::fs::write(model_dir.join("encoder-model.onnx"), b"stub").unwrap();
 
-        let message = error_message(open_transcriber(
-            PARAKEET_TDT,
-            model_dir.clone(),
-            &settings(),
-        ));
+        let result = open_transcriber(PARAKEET_TDT, model_dir.clone(), &settings());
 
         let expected = format!(
             "Model '{PARAKEET_TDT}' is incomplete: {} is missing.\n\
-             Reinstall it: rm -r {} && voicsh models install {PARAKEET_TDT}",
-            model_dir.join("encoder-model.onnx.data").display(),
-            model_dir.display()
+             Install it: voicsh models install {PARAKEET_TDT}",
+            model_dir.join("encoder-model.onnx.data").display()
         );
-        assert_eq!(message, expected);
-    }
-
-    #[cfg(feature = "parakeet")]
-    #[test]
-    fn test_missing_snapshot_file_is_none_when_all_files_present() {
-        let dir = tempfile::tempdir().unwrap();
-        let ModelBackend::ParakeetTdt(snapshot) = get_model(PARAKEET_TDT).unwrap().backend else {
-            panic!("{PARAKEET_TDT} must use the ParakeetTdt backend");
-        };
-        for file in snapshot.files {
-            std::fs::write(dir.path().join(file.name), b"stub").unwrap();
+        match result {
+            Err(VoicshError::Other(message)) => assert_eq!(message, expected),
+            Err(other) => panic!("expected VoicshError::Other, got {other:?}"),
+            Ok(t) => panic!("expected an error, loaded {}", t.model_name()),
         }
-
-        assert_eq!(missing_snapshot_file(snapshot, dir.path()), None);
     }
 }

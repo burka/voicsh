@@ -1,8 +1,8 @@
 //! Speech-to-text model catalog.
 //!
 //! Lists every downloadable transcription model: Whisper GGML files (one file
-//! per model) and NVIDIA Parakeet TDT / Nemotron ONNX exports (one directory
-//! of pinned files per model). [`ModelInfo::backend`] says which engine loads it.
+//! per model) and NVIDIA Parakeet TDT ONNX exports (a set of files pinned to
+//! one Hugging Face revision). [`ModelInfo::backend`] says which engine loads it.
 
 /// Base URL for downloading Whisper GGML models from HuggingFace.
 pub const HF_BASE_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main";
@@ -22,39 +22,22 @@ pub enum ModelBackend {
 
 /// A set of files pinned to one revision of a HuggingFace repository.
 ///
-/// Installed as a directory named after the model; each file is verified by
-/// its own SHA-256.
+/// Installed into the standard Hugging Face hub cache (see
+/// `models::download::snapshot_dir_in`); each file is verified by its own SHA-256.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HfSnapshot {
     /// Repository id, e.g. `"istupakov/parakeet-tdt-0.6b-v3-onnx"`.
     pub repo: &'static str,
     /// Full git commit hash the files are pinned to.
     pub revision: &'static str,
-    /// Directory inside the repository holding the files; empty for the root.
-    pub dir: &'static str,
-    /// Every file the backend needs, all downloaded into the model directory.
+    /// Every file the backend needs, at the repository root.
     pub files: &'static [ModelFile],
-}
-
-impl HfSnapshot {
-    /// Download URL for `file_name` at the pinned revision.
-    pub fn file_url(&self, file_name: &str) -> String {
-        let base = format!(
-            "https://huggingface.co/{}/resolve/{}",
-            self.repo, self.revision
-        );
-        if self.dir.is_empty() {
-            format!("{base}/{file_name}")
-        } else {
-            format!("{base}/{}/{file_name}", self.dir)
-        }
-    }
 }
 
 /// One file of an [`HfSnapshot`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ModelFile {
-    /// File name inside the repository and inside the installed model directory.
+    /// File name at the repository root and inside the installed snapshot directory.
     pub name: &'static str,
     /// Size in megabytes (10^6 bytes, rounded up).
     pub size_mb: u32,
@@ -114,11 +97,10 @@ impl ModelInfo {
 /// Parakeet TDT 0.6B v3 (25 European languages), fp32 ONNX export.
 /// Weights: CC-BY-4.0 (NVIDIA). Export: istupakov/parakeet-tdt-0.6b-v3-onnx.
 ///
-/// fp32 on purpose; see "Parakeet / Nemotron backend" in DEVELOPMENT.md.
+/// fp32 on purpose; see "Parakeet backend" in DEVELOPMENT.md.
 const PARAKEET_TDT_V3: HfSnapshot = HfSnapshot {
     repo: "istupakov/parakeet-tdt-0.6b-v3-onnx",
     revision: "8f23f0c03c8761650bdb5b40aaf3e40d2c15f1ce",
-    dir: "",
     files: &[
         ModelFile {
             name: "encoder-model.onnx",
@@ -150,7 +132,6 @@ const PARAKEET_TDT_V3: HfSnapshot = HfSnapshot {
 const PARAKEET_ULTRA_INT8: HfSnapshot = HfSnapshot {
     repo: "wothers/parakeet-tdt-0.6b-ultra-onnx-int8",
     revision: "94623be6449a7beb0ea62b85104d3be45b93ed9e",
-    dir: "",
     files: &[
         ModelFile {
             name: "encoder-model.int8.onnx",
@@ -166,38 +147,6 @@ const PARAKEET_ULTRA_INT8: HfSnapshot = HfSnapshot {
             name: "vocab.txt",
             size_mb: 1,
             sha256: "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d",
-        },
-    ],
-};
-
-/// Nemotron 3.5 ASR streaming 0.6B (multilingual), fp32 ONNX export by the
-/// parakeet-rs author. Weights: OpenMDW-1.1 (NVIDIA).
-///
-/// fp32 on purpose; see "Parakeet / Nemotron backend" in DEVELOPMENT.md.
-const NEMOTRON_3_5: HfSnapshot = HfSnapshot {
-    repo: "altunenes/parakeet-rs",
-    revision: "26684938ff242cb4f7a65fad712476c6015a4477",
-    dir: "nemotron-3.5-asr-streaming-0.6b-onnx",
-    files: &[
-        ModelFile {
-            name: "encoder.onnx",
-            size_mb: 5,
-            sha256: "487519292b5b12178442dabc9ad5803f859354680ec929140d4027dceb16a20d",
-        },
-        ModelFile {
-            name: "encoder.onnx.data",
-            size_mb: 2496,
-            sha256: "1cdddec47b0570170183716dff74df8ca827facb41b11302ebdd479616171988",
-        },
-        ModelFile {
-            name: "decoder_joint.onnx",
-            size_mb: 98,
-            sha256: "a4258dfb3a4c5c15ef3ff7e52483bf9b4fcf721ae5a8d2dac777178e8fa39252",
-        },
-        ModelFile {
-            name: "tokenizer.model",
-            size_mb: 1,
-            sha256: "ce3895e40806f02a26c3a225161b96ef682d6c0054bae32a245dec4258d7d291",
         },
     ],
 };
@@ -519,15 +468,6 @@ pub const MODELS: &[ModelInfo] = &[
         quantized: true,
         backend: ModelBackend::ParakeetTdt(&PARAKEET_ULTRA_INT8),
     },
-    ModelInfo {
-        name: "nemotron-3.5-asr-0.6b",
-        size_mb: 2600,
-        sha1: "",
-        sha256: "",
-        english_only: false,
-        quantized: false,
-        backend: ModelBackend::Nemotron(&NEMOTRON_3_5),
-    },
 ];
 
 /// Resolve legacy model name aliases.
@@ -694,7 +634,7 @@ mod tests {
     fn test_list_models_not_empty() {
         let models = list_models();
         assert!(!models.is_empty());
-        assert_eq!(models.len(), 35);
+        assert_eq!(models.len(), 34);
     }
 
     #[test]
@@ -794,7 +734,6 @@ mod tests {
             // ONNX snapshot models
             ("parakeet-tdt-0.6b-v3", 2552),
             ("parakeet-ultra-0.6b-int8", 893),
-            ("nemotron-3.5-asr-0.6b", 2600),
         ];
 
         for (name, expected_size) in sizes {
@@ -928,11 +867,7 @@ mod tests {
             .iter()
             .filter_map(|m| m.snapshot().map(|s| (m, s)))
             .collect();
-        assert_eq!(
-            snapshot_models.len(),
-            3,
-            "Parakeet TDT, Parakeet Ultra and Nemotron"
-        );
+        assert_eq!(snapshot_models.len(), 2, "Parakeet TDT and Parakeet Ultra");
 
         for (model, snapshot) in snapshot_models {
             assert_eq!(
@@ -1002,53 +937,6 @@ mod tests {
                 "vocab.txt"
             ]
         );
-        assert_eq!(
-            model.snapshot().unwrap().file_url("vocab.txt"),
-            "https://huggingface.co/wothers/parakeet-tdt-0.6b-ultra-onnx-int8/resolve/\
-             94623be6449a7beb0ea62b85104d3be45b93ed9e/vocab.txt"
-        );
-    }
-
-    #[test]
-    fn test_nemotron_entry_lists_files_parakeet_rs_loads() {
-        let model = get_model("nemotron-3.5-asr-0.6b").unwrap();
-        assert_eq!(model.backend, ModelBackend::Nemotron(&NEMOTRON_3_5));
-        assert_eq!(
-            file_names(model.name),
-            [
-                "encoder.onnx",
-                "encoder.onnx.data",
-                "decoder_joint.onnx",
-                "tokenizer.model"
-            ]
-        );
-    }
-
-    #[test]
-    fn test_snapshot_file_url_pins_revision() {
-        let snapshot = get_model("parakeet-tdt-0.6b-v3")
-            .unwrap()
-            .snapshot()
-            .unwrap();
-        assert_eq!(
-            snapshot.file_url("vocab.txt"),
-            "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/\
-             8f23f0c03c8761650bdb5b40aaf3e40d2c15f1ce/vocab.txt"
-        );
-    }
-
-    #[test]
-    fn test_snapshot_file_url_includes_repo_directory() {
-        let snapshot = get_model("nemotron-3.5-asr-0.6b")
-            .unwrap()
-            .snapshot()
-            .unwrap();
-        assert_eq!(
-            snapshot.file_url("tokenizer.model"),
-            "https://huggingface.co/altunenes/parakeet-rs/resolve/\
-             26684938ff242cb4f7a65fad712476c6015a4477/\
-             nemotron-3.5-asr-streaming-0.6b-onnx/tokenizer.model"
-        );
     }
 
     #[test]
@@ -1058,11 +946,7 @@ mod tests {
 
     #[test]
     fn test_snapshot_models_have_no_language_variants() {
-        for name in [
-            "parakeet-tdt-0.6b-v3",
-            "parakeet-ultra-0.6b-int8",
-            "nemotron-3.5-asr-0.6b",
-        ] {
+        for name in ["parakeet-tdt-0.6b-v3", "parakeet-ultra-0.6b-int8"] {
             assert_eq!(english_variant(name), None);
             assert_eq!(multilingual_variant(name), Some(name));
             assert_eq!(resolve_model_for_language(name, "de", true), name);

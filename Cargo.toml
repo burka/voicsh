@@ -82,7 +82,9 @@ candle-core = { version = "0.11", optional = true }
 candle-nn = { version = "0.11", optional = true }
 candle-transformers = { version = "0.11", optional = true }
 tokenizers = { version = "0.23", default-features = false, features = ["onig"], optional = true }
-hf-hub = { version = "1.0", features = ["blocking"], optional = true }
+
+# Snapshot model downloads into the standard Hugging Face hub cache
+hf-hub = { version = "1.0", optional = true }
 
 # Speech-to-text: NVIDIA Parakeet TDT / Nemotron via ONNX Runtime (CPU).
 # `ort` is listed only to select its features: prebuilt static ONNX Runtime
@@ -96,16 +98,16 @@ xkeysym = { version = "0.2", optional = true }
 
 [features]
 default = ["full"]
-full = ["whisper", "cpal-audio", "model-download", "cli", "portal"]
+full = ["whisper", "parakeet", "cpal-audio", "model-download", "cli", "portal"]
 whisper = ["whisper-rs"]
 parakeet = ["dep:parakeet-rs", "dep:ort"]
 cpal-audio = ["dep:cpal"]
-model-download = ["dep:reqwest", "dep:sha1", "dep:sha2", "dep:indicatif", "dep:futures-util", "dep:dirs"]
+model-download = ["dep:reqwest", "dep:sha1", "dep:sha2", "dep:indicatif", "dep:futures-util", "dep:dirs", "dep:hf-hub"]
 cli = ["dep:clap", "dep:clap_complete", "dep:dirs", "dep:humantime", "dep:owo-colors"]
 portal = ["dep:ashpd", "dep:dirs", "dep:xkeysym"]
 benchmark = ["dep:sysinfo", "dep:flate2", "whisper", "model-download", "cli"]
 symspell = ["dep:symspell"]
-error-correction = ["dep:candle-core", "dep:candle-nn", "dep:candle-transformers", "dep:tokenizers", "dep:hf-hub", "model-download"]
+error-correction = ["dep:candle-core", "dep:candle-nn", "dep:candle-transformers", "dep:tokenizers", "model-download", "hf-hub/blocking"]
 cuda = ["full", "whisper-rs/cuda"]
 vulkan = ["full", "whisper-rs/vulkan"]
 hipblas = ["full", "whisper-rs/hipblas"]

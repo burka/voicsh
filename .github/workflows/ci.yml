@@ -8,7 +8,10 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # Portable ggml: -march=native artifacts restored from rust-cache on a different runner CPU die with SIGILL.
+  GGML_NATIVE: "OFF"
 
+# Test policy: see DEVELOPMENT.md, "Feature policy".
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -26,14 +29,16 @@ jobs:
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ggml-portable
 
       - name: Format check
         run: cargo fmt -- --check
 
-      - name: Clippy (reduced feature set)
+      - name: Clippy
         run: |
-          cargo clippy --lib --no-default-features --features cli,portal,model-download \
-            --message-format=json -- -D warnings 2>&1 | tee /tmp/clippy.json
+          set -o pipefail
+          cargo clippy --message-format=json -- -D warnings 2>&1 | tee /tmp/clippy.json
 
       - name: Generate SARIF from clippy
         if: always()
@@ -48,8 +53,25 @@ jobs:
           sarif_file: clippy-results.sarif
           category: clippy
 
-      - name: Build (reduced feature set)
-        run: cargo build --lib --no-default-features --features cli,portal,model-download
+      - name: Build
+        run: cargo build
+
+      - name: Test
+        run: cargo test
+
+  reduced-feature-guards:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy (cli + portal + model-download)
+        run: cargo clippy --lib --no-default-features --features cli,portal,model-download -- -D warnings
 
       - name: Test (cli + portal + model-download)
         run: cargo test --lib --no-default-features --features cli,portal,model-download
@@ -59,29 +81,6 @@ jobs:
 
       - name: Test (no features)
         run: cargo test --lib --no-default-features
-
-  check-full:
-    runs-on: ubuntu-latest
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install system dependencies
-        run: sudo apt-get update && sudo apt-get install -y cmake pkg-config libasound2-dev
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Build (full feature set)
-        run: cargo build
-
-      - name: Test (full feature set)
-        run: cargo test
-
-      - name: Report full-build status
-        if: failure()
-        run: echo "::warning::Full-feature build failed — check cmake/ALSA dependencies"
 
   check-error-correction:
     runs-on: ubuntu-latest
@@ -139,6 +138,8 @@ jobs:
           toolchain: "1.95"
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ggml-portable
 
       - name: Build with MSRV
-        run: cargo build --lib --no-default-features --features cli,portal,model-download
+        run: cargo build

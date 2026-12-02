@@ -6,7 +6,7 @@
 //! # Feature Gate
 //!
 //! Requires the `parakeet` feature. The build downloads a prebuilt ONNX Runtime
-//! (see DEVELOPMENT.md, "Parakeet / Nemotron backend").
+//! (see DEVELOPMENT.md, "Parakeet backend").
 
 use crate::audio::vad::{Clock, SystemClock};
 use crate::defaults;
@@ -520,11 +520,9 @@ mod tests {
     }
 }
 
-/// Real-model tests. Ignored by default: they need the models installed
-/// (`voicsh models install parakeet-tdt-0.6b-v3` and
-/// `voicsh models install nemotron-3.5-asr-0.6b`) and take seconds each.
-/// Run with:
-/// `cargo test --lib --features parakeet stt::parakeet -- --ignored`
+/// Real-model tests. Ignored by default: they need the model installed
+/// (`voicsh models install parakeet-tdt-0.6b-v3`) and take seconds each.
+/// Run with: `cargo test --lib stt::parakeet -- --ignored`
 #[cfg(all(test, feature = "model-download"))]
 mod real_model_tests {
     use super::*;
@@ -567,45 +565,6 @@ mod real_model_tests {
 
         assert_quick_brown_fox(&result.text);
         assert_eq!(transcriber.model_name(), "parakeet-tdt-0.6b-v3");
-    }
-
-    /// Transcribes the English fixture with the installed Nemotron model and
-    /// checks the detected language and token confidence.
-    #[test]
-    #[ignore = "needs installed nemotron-3.5-asr-0.6b model"]
-    fn test_nemotron_transcribes_known_speech() {
-        let dir = installed_model_dir("nemotron-3.5-asr-0.6b");
-        let transcriber =
-            ParakeetTranscriber::new(config(ParakeetArchitecture::Nemotron, dir)).unwrap();
-
-        let result = transcriber.transcribe(&quick_brown_fox()).unwrap();
-
-        assert_quick_brown_fox(&result.text);
-        assert_eq!(result.language, "en");
-        assert!(result.confidence > 0.5, "confidence {}", result.confidence);
-    }
-
-    /// Rejects a language Nemotron has no prompt for, with a hint to fix the config.
-    #[test]
-    #[ignore = "needs installed nemotron-3.5-asr-0.6b model"]
-    fn test_nemotron_rejects_unsupported_language() {
-        let mut config = config(
-            ParakeetArchitecture::Nemotron,
-            installed_model_dir("nemotron-3.5-asr-0.6b"),
-        );
-        config.language = "xx".to_string();
-
-        let error = ParakeetTranscriber::new(config).unwrap_err();
-
-        match error {
-            VoicshError::TranscriptionInferenceFailed { message } => {
-                assert!(
-                    message.starts_with("Nemotron cannot transcribe language 'xx'"),
-                    "message: {message}"
-                );
-            }
-            other => panic!("expected TranscriptionInferenceFailed, got {other:?}"),
-        }
     }
 
     /// Unloads after the idle threshold and reloads lazily on the next chunk.

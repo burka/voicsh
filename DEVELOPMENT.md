@@ -69,29 +69,34 @@ sudo apt install libopenblas-dev
 
 The build script runs preflight checks and will panic with specific guidance before compilation starts. If you need to bypass the check: `export CLANG_PATH=/usr/bin/clang-20`.
 
-### Parakeet / Nemotron backend
+## Feature policy
 
-The optional `parakeet` feature adds NVIDIA Parakeet TDT v3 and Nemotron 3.5 ASR. They run as ONNX models on the CPU through [parakeet-rs](https://crates.io/crates/parakeet-rs) and ONNX Runtime (`src/stt/parakeet.rs`). The catalog's `ModelBackend` decides which engine loads a model (`src/stt/loader.rs`). Whisper stays the default.
+Tested is always only everything (`full`), and the default install is everything: `default = ["full"]`, and the gate in [CLAUDE.md](CLAUDE.md#commands-before-every-commit) and the `check` job in `.github/workflows/ci.yml` build, lint and test that set. Every feature stays individually switchable; the reduced `--no-default-features` jobs are cheap compile guards, not a second supported configuration.
+
+Error correction (`error-correction`, `symspell`) is experimental and not part of `full`. Opt in with `cargo build --features error-correction,symspell`; its CI job may fail without failing the build.
+
+### Parakeet backend
+
+The `parakeet` feature (part of `full`) adds NVIDIA Parakeet TDT v3 and Parakeet Ultra. They run as ONNX models on the CPU through [parakeet-rs](https://crates.io/crates/parakeet-rs) and ONNX Runtime (`src/stt/parakeet.rs`). The catalog's `ModelBackend` decides which engine loads a model (`src/stt/loader.rs`). Whisper stays the default model.
 
 ```bash
-cargo build --features parakeet
-voicsh models install parakeet-tdt-0.6b-v3   # or parakeet-ultra-0.6b-int8, nemotron-3.5-asr-0.6b
+voicsh models install parakeet-tdt-0.6b-v3   # or parakeet-ultra-0.6b-int8
 voicsh config set stt.model parakeet-tdt-0.6b-v3
 ```
 
 - **ONNX Runtime binaries:** by default, `ort-sys` downloads a prebuilt static ONNX Runtime from `cdn.pyke.io` at build time and caches it in `~/.cache/ort.pyke.io`. For offline builds, set `ORT_LIB_PATH` to a local ONNX Runtime build. `ORT_SKIP_DOWNLOAD=1` makes a missing library fail instead of fetching it.
+- **Model storage:** Parakeet models are multi-file Hugging Face snapshots, stored in the standard Hugging Face hub cache (`$HF_HUB_CACHE`, else `$HF_HOME/hub`, else `~/.cache/huggingface/hub`), pinned to the catalog revision. A snapshot already there (e.g. from `hf download <repo> --revision <rev>`) is used without downloading. Every file is checked against the catalog's SHA-256 once per install; `~/.cache/voicsh/verified` remembers what was checked. `download::snapshot_dir_in` (`src/models/download.rs`) is the one path resolver. Whisper ggml files and dictionaries stay in `~/.cache/voicsh/`.
 - **Models and licenses:**
 
   | Model | Source | License |
   |-------|--------|---------|
   | `parakeet-tdt-0.6b-v3` | `istupakov/parakeet-tdt-0.6b-v3-onnx` (fp32 export of `nvidia/parakeet-tdt-0.6b-v3`) | CC-BY-4.0 |
   | `parakeet-ultra-0.6b-int8` | `wothers/parakeet-tdt-0.6b-ultra-onnx-int8` (int8 export of Parakeet Ultra, per-channel MatMul quantization) | CC-BY-4.0 |
-  | `nemotron-3.5-asr-0.6b` | `altunenes/parakeet-rs`, directory `nemotron-3.5-asr-streaming-0.6b-onnx` (fp32 export of `nvidia/nemotron-3.5-asr-streaming-0.6b`) | OpenMDW-1.1 |
 
-  The two fp32 entries ship as fp32 (about 2.5 GB on disk and in RAM). The published int8 builds (`istupakov/parakeet-tdt-0.6b-v3-onnx`'s `*.int8.onnx`, `smcleod/nemotron-3.5-asr-streaming-0.6b-int8`) come from `onnxruntime` `quantize_dynamic` with default settings, which quantizes the encoder per-tensor. They transcribe markedly worse, drift into English on German speech, and Nemotron in `auto` mode sometimes picks the wrong language or returns nothing.
+  `parakeet-tdt-0.6b-v3` ships as fp32 (about 2.5 GB on disk and in RAM). The published int8 builds (`istupakov/parakeet-tdt-0.6b-v3-onnx`'s `*.int8.onnx`, `smcleod/nemotron-3.5-asr-streaming-0.6b-int8`) come from `onnxruntime` `quantize_dynamic` with default settings, which quantizes the encoder per-tensor. They transcribe markedly worse, drift into English on German speech, and the Nemotron build in `auto` mode sometimes picks the wrong language or returns nothing. `parakeet-ultra-0.6b-int8` avoids this with per-channel quantization.
 
-- **Language:** Parakeet TDT detects the language itself, ignores `stt.language`, and reports no language and a fixed confidence of 1.0. Nemotron accepts `auto` or a language code and reports the language tag it emits, along with token confidences.
-- **Real-model tests** are `#[ignore]`d. Install both models, then run `cargo test --lib --features parakeet stt::parakeet -- --ignored`.
+- **Language:** Parakeet TDT detects the language itself, ignores `stt.language`, and reports no language and a fixed confidence of 1.0.
+- **Real-model tests** are `#[ignore]`d. Install `parakeet-tdt-0.6b-v3`, then run `cargo test --lib stt::parakeet -- --ignored`.
 
 ## Local Install
 
@@ -108,15 +113,11 @@ Installs to `~/.cargo/bin/voicsh`.
 ### Commands
 
 ```bash
-# Fast (no whisper-rs compilation):
-cargo test --lib --no-default-features --features portal
-cargo test --lib --no-default-features
-
-# Full (slow, compiles whisper-rs):
-cargo test --lib
+cargo test                                         # the gate (full)
+cargo test --lib --no-default-features             # fast guard, skips whisper-rs and ONNX Runtime
 ```
 
-The `--lib` flag is required — integration tests need a real model file.
+Integration tests that need a real model file skip when none is installed.
 
 ### Mocking Pattern
 
