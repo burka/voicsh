@@ -35,8 +35,9 @@ pub fn open_transcriber(
     model_path: PathBuf,
     settings: &TranscriberSettings,
 ) -> Result<Arc<dyn Transcriber>> {
-    let backend = get_model(model_name).map_or(ModelBackend::Whisper, |model| model.backend);
-    match backend {
+    let model = get_model(model_name);
+    let quantized = model.is_some_and(|model| model.quantized);
+    match model.map_or(ModelBackend::Whisper, |model| model.backend) {
         ModelBackend::Whisper => Ok(Arc::new(WhisperTranscriber::new(WhisperConfig {
             model_path,
             language: settings.language.clone(),
@@ -48,6 +49,7 @@ pub fn open_transcriber(
             Architecture::Tdt,
             model_name,
             snapshot,
+            quantized,
             model_path,
             settings,
         ),
@@ -55,6 +57,7 @@ pub fn open_transcriber(
             Architecture::Nemotron,
             model_name,
             snapshot,
+            quantized,
             model_path,
             settings,
         ),
@@ -76,6 +79,7 @@ fn open_parakeet(
     architecture: Architecture,
     model_name: &str,
     snapshot: &HfSnapshot,
+    quantized: bool,
     model_dir: PathBuf,
     settings: &TranscriberSettings,
 ) -> Result<Arc<dyn Transcriber>> {
@@ -87,6 +91,7 @@ fn open_parakeet(
         model_dir,
         language: settings.language.clone(),
         threads: settings.threads,
+        quantized,
         idle_unload_after: settings.idle_unload_after,
     })?))
 }
@@ -96,6 +101,7 @@ fn open_parakeet(
     _architecture: Architecture,
     model_name: &str,
     _snapshot: &HfSnapshot,
+    _quantized: bool,
     _model_dir: PathBuf,
     _settings: &TranscriberSettings,
 ) -> Result<Arc<dyn Transcriber>> {

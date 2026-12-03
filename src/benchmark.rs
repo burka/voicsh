@@ -20,6 +20,7 @@ use sysinfo::{
 
 use crate::audio::wav::WavAudioSource;
 use crate::defaults;
+use crate::models::catalog::{ModelBackend, get_model};
 use crate::models::download::{list_installed_models, model_path};
 use crate::stt::loader::{TranscriberSettings, open_transcriber};
 use crate::stt::transcriber::Transcriber;
@@ -264,7 +265,7 @@ impl SystemInfo {
 
         // GPU info
         let gpu_info = if let Some(ref gpu) = self.gpu_info {
-            if self.whisper_backend.contains("CPU") {
+            if self.whisper_backend.contains("CPU") && !cfg!(feature = "parakeet-cuda") {
                 format!("{} (not in use)", gpu.display())
             } else {
                 gpu.display()
@@ -572,19 +573,28 @@ pub fn print_guidance(results: &[BenchmarkResult], system_info: &SystemInfo) {
         );
     }
 
-    // GPU recommendation if detected but not in use
-    if let Some(ref gpu) = system_info.gpu_info
-        && system_info.whisper_backend.contains("CPU")
-    {
-        let display = gpu.display();
-        if gpu.name.contains("NVIDIA") {
-            println!("\n  GPU detected ({}) but not in use.", display);
-            println!("  Compile with CUDA for 10-50x speedup:");
-            println!("    cargo build --release --features cuda");
-        } else if gpu.name.contains("AMD") {
-            println!("\n  GPU detected ({}) but not in use.", display);
-            println!("  Compile with HipBLAS for GPU acceleration:");
-            println!("    cargo build --release --features hipblas");
+    // GPU recommendation for benchmarked models this build keeps on the CPU
+    if let Some(ref gpu) = system_info.gpu_info {
+        let features = gpu_rebuild_features(
+            &gpu.name,
+            results.iter().map(|r| r.model_name.as_str()),
+            !system_info.whisper_backend.contains("CPU"),
+            cfg!(feature = "parakeet-cuda"),
+        );
+        if !features.is_empty() {
+            println!(
+                "\n  GPU detected ({}) but these models ran on the CPU. Rebuild to use it:",
+                gpu.display()
+            );
+            println!(
+                "    cargo build --release --features {}",
+                features.join(",")
+            );
+            if features.contains(&"parakeet-cuda") {
+                println!(
+                    "  parakeet-cuda needs cuDNN 9 for CUDA 13; see DEVELOPMENT.md, \"GPU Backend Dependencies\"."
+                );
+            }
         }
     }
 
@@ -592,6 +602,45 @@ pub fn print_guidance(results: &[BenchmarkResult], system_info: &SystemInfo) {
     if list_installed_models().len() <= 2 {
         println!("\n  Run 'voicsh models list' to discover more models to compare.");
     }
+}
+
+/// Cargo features that would move the benchmarked models onto the detected GPU.
+///
+/// Whisper uses the GPU through whisper.cpp (`cuda` on NVIDIA, `hipblas` on
+/// AMD); full-precision Parakeet models through `parakeet-cuda` (NVIDIA only).
+/// int8 Parakeet models stay on the CPU in every build.
+fn gpu_rebuild_features<'a>(
+    gpu_name: &str,
+    model_names: impl IntoIterator<Item = &'a str>,
+    whisper_on_gpu: bool,
+    parakeet_on_gpu: bool,
+) -> Vec<&'static str> {
+    let nvidia = gpu_name.contains("NVIDIA");
+    let whisper_feature = if nvidia {
+        Some("cuda")
+    } else if gpu_name.contains("AMD") {
+        Some("hipblas")
+    } else {
+        None
+    };
+    let mut features = Vec::new();
+    for name in model_names {
+        let feature = match get_model(name).map(|model| (model.backend, model.quantized)) {
+            None | Some((ModelBackend::Whisper, _)) if !whisper_on_gpu => whisper_feature,
+            Some((ModelBackend::ParakeetTdt(_) | ModelBackend::Nemotron(_), false))
+                if nvidia && !parakeet_on_gpu =>
+            {
+                Some("parakeet-cuda")
+            }
+            _ => None,
+        };
+        if let Some(feature) = feature
+            && !features.contains(&feature)
+        {
+            features.push(feature);
+        }
+    }
+    features
 }
 
 pub fn print_json_report(report: &BenchmarkReport) {
@@ -617,6 +666,59 @@ mod tests {
         let info = parse_nvidia_gpu("GeForce RTX 4090");
         assert_eq!(info.name, "NVIDIA GeForce RTX 4090");
         assert_eq!(info.vram_mb, None);
+    }
+
+    const NVIDIA: &str = "NVIDIA GeForce RTX 5060 Ti";
+
+    #[test]
+    fn gpu_rebuild_features_suggests_each_engine_once_on_cpu_build() {
+        let models = [
+            "base",
+            "parakeet-tdt-0.6b-v3",
+            "small",
+            "parakeet-tdt-0.6b-v3",
+        ];
+        assert_eq!(
+            gpu_rebuild_features(NVIDIA, models, false, false),
+            vec!["cuda", "parakeet-cuda"]
+        );
+    }
+
+    #[test]
+    fn gpu_rebuild_features_suggests_nothing_once_parakeet_runs_on_gpu() {
+        assert_eq!(
+            gpu_rebuild_features(NVIDIA, ["parakeet-tdt-0.6b-v3"], false, true),
+            Vec::<&str>::new()
+        );
+    }
+
+    #[test]
+    fn gpu_rebuild_features_keeps_int8_parakeet_on_cpu() {
+        assert_eq!(
+            gpu_rebuild_features(NVIDIA, ["parakeet-ultra-0.6b-int8"], false, false),
+            Vec::<&str>::new()
+        );
+    }
+
+    #[test]
+    fn gpu_rebuild_features_suggests_parakeet_cuda_only_on_nvidia() {
+        assert_eq!(
+            gpu_rebuild_features(
+                "AMD Radeon RX 7900 XTX",
+                ["parakeet-tdt-0.6b-v3", "custom-model"],
+                false,
+                false
+            ),
+            vec!["hipblas"]
+        );
+    }
+
+    #[test]
+    fn gpu_rebuild_features_suggests_parakeet_cuda_when_whisper_already_on_gpu() {
+        assert_eq!(
+            gpu_rebuild_features(NVIDIA, ["base", "parakeet-tdt-0.6b-v3"], true, false),
+            vec!["parakeet-cuda"]
+        );
     }
 
     #[test]
