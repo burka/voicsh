@@ -3,12 +3,13 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use crate::benchmark::{ResourceMonitor, SystemInfo, benchmark_model, compute_default_threads};
+use crate::benchmark::{ResourceMonitor, SystemInfo, benchmark_model};
 use crate::config::Config;
 use crate::inject::environment::{detect_environment, print_environment_summary};
 use crate::models::catalog;
 use crate::models::download::{download_model, is_model_installed, models_dir};
 use crate::models::remote::fetch_remote_models;
+use crate::stt::whisper::compute_default_threads;
 
 // ── Tuning constants ────────────────────────────────────────────────────
 

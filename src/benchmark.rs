@@ -23,17 +23,7 @@ use crate::defaults;
 use crate::models::download::{list_installed_models, model_path};
 use crate::stt::loader::{TranscriberSettings, open_transcriber};
 use crate::stt::transcriber::Transcriber;
-
-/// Compute default thread count for whisper inference.
-///
-/// Uses most available threads while leaving headroom for the OS:
-/// `min(cpu_threads, max(4, floor((cpu_threads - 1) * 0.9)))`
-///
-/// This avoids whisper.cpp's conservative default of `min(4, n_processors)`.
-pub fn compute_default_threads(cpu_threads: usize) -> usize {
-    let headroom = ((cpu_threads.saturating_sub(1) as f64) * 0.9).floor() as usize;
-    cpu_threads.min(headroom.max(4))
-}
+use crate::stt::whisper::compute_default_threads;
 
 /// GPU hardware information.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -614,43 +604,6 @@ pub fn print_json_report(report: &BenchmarkReport) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn compute_default_threads_single_core() {
-        // min(1, max(4, 0*0.9)) = min(1, 4) = 1
-        assert_eq!(compute_default_threads(1), 1);
-    }
-
-    #[test]
-    fn compute_default_threads_two_cores() {
-        // min(2, max(4, 1*0.9)) = min(2, 4) = 2
-        assert_eq!(compute_default_threads(2), 2);
-    }
-
-    #[test]
-    fn compute_default_threads_four_cores() {
-        // min(4, max(4, 3*0.9=2)) = min(4, 4) = 4
-        assert_eq!(compute_default_threads(4), 4);
-    }
-
-    #[test]
-    fn compute_default_threads_eight_cores() {
-        // min(8, max(4, 7*0.9=6)) = min(8, 6) = 6
-        assert_eq!(compute_default_threads(8), 6);
-    }
-
-    #[test]
-    fn compute_default_threads_twenty_cores() {
-        // min(20, max(4, 19*0.9=17)) = min(20, 17) = 17
-        assert_eq!(compute_default_threads(20), 17);
-    }
-
-    #[test]
-    fn compute_default_threads_zero() {
-        // Edge case: 0 threads (shouldn't happen, but be safe)
-        // min(0, max(4, 0*0.9=0)) = min(0, 4) = 0
-        assert_eq!(compute_default_threads(0), 0);
-    }
 
     #[test]
     fn parse_nvidia_gpu_with_vram() {
