@@ -1,7 +1,9 @@
 //! NVIDIA Parakeet TDT and Nemotron speech-to-text via ONNX Runtime.
 //!
-//! Both models run on the CPU through [`parakeet_rs`]. Each pipeline chunk is
-//! transcribed offline (independently); Nemotron's streaming mode is not used.
+//! Both models run through [`parakeet_rs`], on the CPU unless the
+//! `parakeet-cuda` feature puts full-precision models on an NVIDIA GPU. Each
+//! pipeline chunk is transcribed offline (independently); Nemotron's streaming
+//! mode is not used.
 //!
 //! # Feature Gate
 //!
@@ -16,6 +18,7 @@ use crate::stt::transcriber::{TokenProbability, Transcriber, TranscriptionResult
 use parakeet_rs::ort::environment::Environment;
 use parakeet_rs::{ExecutionConfig, Nemotron, ParakeetTDT, Transcriber as _};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -38,6 +41,8 @@ pub struct ParakeetConfig {
     pub language: String,
     /// ONNX Runtime intra-op threads (None = parakeet-rs default).
     pub threads: Option<usize>,
+    /// int8 weights: always run on the CPU, even with `parakeet-cuda`.
+    pub quantized: bool,
     /// How long the model can sit idle in memory before unloading. `None` = never unload.
     pub idle_unload_after: Option<Duration>,
 }
@@ -195,7 +200,30 @@ fn inference_error(error: parakeet_rs::Error) -> VoicshError {
 }
 
 fn load_engine(config: &ParakeetConfig) -> Result<Engine> {
-    let execution = execution_config(config.threads)?;
+    let (mut engine, placement) =
+        load_preferring_gpu(gpu_provider(config.quantized, cuda_provider), |provider| {
+            load_model(config, provider)
+        })?;
+    report_placement(&placement);
+    if let Engine::Nemotron(model) = &mut engine {
+        model.set_target_lang(&config.language).map_err(|e| {
+            VoicshError::TranscriptionInferenceFailed {
+                message: format!(
+                    "Nemotron cannot transcribe language '{}': {e}\n\
+                     Set a supported language, e.g.: voicsh config set stt.language auto",
+                    config.language
+                ),
+            }
+        })?;
+    }
+    Ok(engine)
+}
+
+fn load_model(
+    config: &ParakeetConfig,
+    provider: Option<parakeet_rs::ExecutionProvider>,
+) -> Result<Engine> {
+    let execution = execution_config(config, provider)?;
     let load_error = |error: parakeet_rs::Error| VoicshError::TranscriptionInferenceFailed {
         message: format!(
             "Failed to load model from {}: {error}",
@@ -206,31 +234,147 @@ fn load_engine(config: &ParakeetConfig) -> Result<Engine> {
         ParakeetArchitecture::Tdt => {
             ParakeetTDT::from_pretrained(&config.model_dir, Some(execution))
                 .map(|model| Engine::Tdt(Box::new(model)))
-                .map_err(load_error)
         }
         ParakeetArchitecture::Nemotron => {
-            let mut model = Nemotron::from_pretrained(&config.model_dir, Some(execution))
-                .map_err(load_error)?;
-            model.set_target_lang(&config.language).map_err(|e| {
-                VoicshError::TranscriptionInferenceFailed {
-                    message: format!(
-                        "Nemotron cannot transcribe language '{}': {e}\n\
-                         Set a supported language, e.g.: voicsh config set stt.language auto",
-                        config.language
-                    ),
-                }
-            })?;
-            Ok(Engine::Nemotron(Box::new(model)))
+            Nemotron::from_pretrained(&config.model_dir, Some(execution))
+                .map(|model| Engine::Nemotron(Box::new(model)))
+        }
+    }
+    .map_err(load_error)
+}
+
+/// Where a model load ended up running.
+#[derive(Debug, PartialEq)]
+enum Placement {
+    Gpu,
+    Cpu,
+    /// The GPU load failed with this cause and the CPU load succeeded.
+    CpuAfterGpuFailure(String),
+}
+
+/// Load with the GPU provider if there is one, falling back to the CPU.
+///
+/// The CUDA provider registers even when cuDNN is missing; ONNX Runtime only
+/// loads cuDNN while building the session, so that failure shows up here. If
+/// the CPU load fails too, the model itself is unusable and its CPU error is
+/// returned.
+fn load_preferring_gpu<P, T>(
+    gpu: Option<P>,
+    load: impl Fn(Option<P>) -> Result<T>,
+) -> Result<(T, Placement)> {
+    let Some(provider) = gpu else {
+        return load(None).map(|loaded| (loaded, Placement::Cpu));
+    };
+    match load(Some(provider)) {
+        Ok(loaded) => Ok((loaded, Placement::Gpu)),
+        Err(gpu_error) => {
+            load(None).map(|loaded| (loaded, Placement::CpuAfterGpuFailure(gpu_error.to_string())))
         }
     }
 }
 
-fn execution_config(threads: Option<usize>) -> Result<ExecutionConfig> {
-    let config = ExecutionConfig::new().with_environment(ort_environment()?);
-    Ok(match threads {
-        Some(threads) => config.with_intra_threads(threads),
-        None => config,
+/// Set once a GPU load failed: later loads (reloads after idle unloading) go
+/// straight to the CPU instead of failing on the GPU again.
+static GPU_LOAD_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Report on stderr, once per process, that Parakeet runs on the GPU, or why it
+/// fell back to the CPU.
+fn report_placement(placement: &Placement) {
+    static GPU_REPORTED: AtomicBool = AtomicBool::new(false);
+    match placement {
+        Placement::Gpu => {
+            if !GPU_REPORTED.swap(true, Ordering::Relaxed) {
+                eprintln!("{}", cuda_report(&Ok(())));
+            }
+        }
+        Placement::Cpu => {}
+        Placement::CpuAfterGpuFailure(cause) => {
+            GPU_LOAD_FAILED.store(true, Ordering::Relaxed);
+            eprintln!("{}", cuda_report(&Err(cause.clone())));
+        }
+    }
+}
+
+fn execution_config(
+    config: &ParakeetConfig,
+    provider: Option<parakeet_rs::ExecutionProvider>,
+) -> Result<ExecutionConfig> {
+    let execution = ExecutionConfig::new().with_environment(ort_environment()?);
+    let execution = match provider {
+        Some(provider) => execution.with_execution_provider(provider),
+        None => execution,
+    };
+    Ok(match config.threads {
+        Some(threads) => execution.with_intra_threads(threads),
+        None => execution,
     })
+}
+
+/// The GPU execution provider for a model load, or `None` for ONNX Runtime's
+/// default CPU provider.
+///
+/// Quantized (int8) models stay on the CPU: the CUDA provider does not speed
+/// them up. `cuda` is only consulted for full-precision models, so an int8
+/// model never loads the CUDA libraries.
+fn gpu_provider<P>(quantized: bool, cuda: impl FnOnce() -> Option<P>) -> Option<P> {
+    if quantized { None } else { cuda() }
+}
+
+/// The CUDA execution provider, unless it fails to register in this process or
+/// a GPU load already failed.
+///
+/// Probed once per process (model reloads after idle unloading reuse the
+/// verdict); a failed probe is reported once on stderr.
+#[cfg(feature = "parakeet-cuda")]
+fn cuda_provider() -> Option<parakeet_rs::ExecutionProvider> {
+    static REGISTERS: OnceLock<bool> = OnceLock::new();
+    let registers = *REGISTERS.get_or_init(|| {
+        let probe = ort_environment()
+            .map_err(|e| e.to_string())
+            .and_then(|environment| probe_cuda_provider(&environment));
+        if probe.is_err() {
+            eprintln!("{}", cuda_report(&probe));
+        }
+        probe.is_ok()
+    });
+    (registers && !GPU_LOAD_FAILED.load(Ordering::Relaxed))
+        .then_some(parakeet_rs::ExecutionProvider::Cuda)
+}
+
+/// Without `parakeet-cuda` Parakeet always runs on the CPU.
+#[cfg(not(feature = "parakeet-cuda"))]
+fn cuda_provider() -> Option<parakeet_rs::ExecutionProvider> {
+    None
+}
+
+/// Register the CUDA execution provider on a throwaway session builder.
+///
+/// parakeet-rs registers CUDA without `error_on_failure`, so ONNX Runtime
+/// silently runs on the CPU when the provider libraries cannot be loaded. This
+/// probe surfaces that failure instead. cuDNN loads only later, when a session
+/// is built; [`load_preferring_gpu`] handles that failure.
+#[cfg(feature = "parakeet-cuda")]
+fn probe_cuda_provider(environment: &Environment) -> std::result::Result<(), String> {
+    use parakeet_rs::ort::ep::ExecutionProvider as _;
+    let mut builder =
+        parakeet_rs::ort::session::Session::builder(environment).map_err(|e| e.to_string())?;
+    parakeet_rs::ort::ep::CUDA::default()
+        .register(&mut builder)
+        .map_err(|e| e.to_string())
+}
+
+/// The stderr report of whether Parakeet runs on the GPU, and if not, why and
+/// what to install.
+fn cuda_report(outcome: &std::result::Result<(), String>) -> String {
+    match outcome {
+        Ok(()) => "voicsh: Parakeet runs on the GPU (ONNX Runtime CUDA provider)".to_string(),
+        Err(cause) => format!(
+            "voicsh: Parakeet runs on the CPU: the ONNX Runtime CUDA provider is unavailable: {cause}\n\
+             To use the GPU, install cuDNN 9 for CUDA 13 (libcudnn.so.9 on the loader path) and put \
+             libonnxruntime_providers_shared.so and libonnxruntime_providers_cuda.so next to the voicsh binary \
+             (see DEVELOPMENT.md, \"GPU Backend Dependencies\")."
+        ),
+    }
 }
 
 /// The process-wide ONNX Runtime environment.
@@ -332,6 +476,7 @@ fn config(architecture: ParakeetArchitecture, model_dir: PathBuf) -> ParakeetCon
         model_dir,
         language: defaults::AUTO_LANGUAGE.to_string(),
         threads: Some(4),
+        quantized: false,
         idle_unload_after: Some(Duration::from_secs(5)),
     }
 }
@@ -511,6 +656,108 @@ mod tests {
         assert_eq!(result.text, "");
         assert_eq!(result.confidence, 0.0);
         assert_eq!(result.token_probabilities, Vec::new());
+    }
+
+    #[test]
+    fn test_gpu_provider_keeps_quantized_models_on_cpu_without_probing() {
+        let provider = gpu_provider(true, || -> Option<&str> {
+            panic!("int8 models must not probe CUDA")
+        });
+        assert_eq!(provider, None);
+    }
+
+    #[test]
+    fn test_gpu_provider_uses_cuda_for_full_precision_models() {
+        assert_eq!(gpu_provider(false, || Some("cuda")), Some("cuda"));
+    }
+
+    #[test]
+    fn test_gpu_provider_falls_back_to_cpu_when_cuda_is_unusable() {
+        assert_eq!(gpu_provider(false, || None::<&str>), None);
+    }
+
+    fn load_failure(message: &str) -> VoicshError {
+        VoicshError::TranscriptionInferenceFailed {
+            message: message.to_string(),
+        }
+    }
+
+    #[test]
+    fn test_load_preferring_gpu_without_provider_loads_on_cpu() {
+        let (loaded, placement) = load_preferring_gpu(None::<&str>, |provider| {
+            Ok(format!("loaded with {provider:?}"))
+        })
+        .unwrap();
+
+        assert_eq!(loaded, "loaded with None");
+        assert_eq!(placement, Placement::Cpu);
+    }
+
+    #[test]
+    fn test_load_preferring_gpu_uses_gpu_when_it_loads() {
+        let (loaded, placement) = load_preferring_gpu(Some("cuda"), |provider| {
+            Ok(format!("loaded with {provider:?}"))
+        })
+        .unwrap();
+
+        assert_eq!(loaded, "loaded with Some(\"cuda\")");
+        assert_eq!(placement, Placement::Gpu);
+    }
+
+    #[test]
+    fn test_load_preferring_gpu_falls_back_to_cpu_and_keeps_gpu_cause() {
+        let (loaded, placement) = load_preferring_gpu(Some("cuda"), |provider| match provider {
+            Some(_) => Err(load_failure("dlopen failed for libcudnn.so")),
+            None => Ok("cpu engine"),
+        })
+        .unwrap();
+
+        assert_eq!(loaded, "cpu engine");
+        assert_eq!(
+            placement,
+            Placement::CpuAfterGpuFailure(
+                "Transcription inference failed: dlopen failed for libcudnn.so".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn test_load_preferring_gpu_returns_cpu_error_when_both_fail() {
+        let result = load_preferring_gpu(Some("cuda"), |provider| -> Result<()> {
+            match provider {
+                Some(_) => Err(load_failure("gpu failure")),
+                None => Err(load_failure("encoder-model.onnx is corrupt")),
+            }
+        });
+
+        match result {
+            Err(VoicshError::TranscriptionInferenceFailed { message }) => {
+                assert_eq!(message, "encoder-model.onnx is corrupt");
+            }
+            other => panic!("expected the CPU load error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_cuda_report_names_gpu_on_success() {
+        assert_eq!(
+            cuda_report(&Ok(())),
+            "voicsh: Parakeet runs on the GPU (ONNX Runtime CUDA provider)"
+        );
+    }
+
+    #[test]
+    fn test_cuda_report_names_cause_and_next_step_on_failure() {
+        let report = cuda_report(&Err("libcudnn.so.9: cannot open shared object".to_string()));
+
+        assert_eq!(
+            report,
+            "voicsh: Parakeet runs on the CPU: the ONNX Runtime CUDA provider is unavailable: \
+             libcudnn.so.9: cannot open shared object\n\
+             To use the GPU, install cuDNN 9 for CUDA 13 (libcudnn.so.9 on the loader path) and put \
+             libonnxruntime_providers_shared.so and libonnxruntime_providers_cuda.so next to the voicsh binary \
+             (see DEVELOPMENT.md, \"GPU Backend Dependencies\")."
+        );
     }
 
     #[test]

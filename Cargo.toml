@@ -109,6 +109,9 @@ benchmark = ["dep:sysinfo", "dep:flate2", "dep:tar", "dep:strsim", "dep:icu_norm
 symspell = ["dep:symspell"]
 error-correction = ["dep:candle-core", "dep:candle-nn", "dep:candle-transformers", "dep:tokenizers", "model-download", "hf-hub/blocking"]
 cuda = ["full", "whisper-rs/cuda"]
+# Full-precision Parakeet models on an NVIDIA GPU via ONNX Runtime's CUDA provider.
+# Runtime requirements: DEVELOPMENT.md, "GPU Backend Dependencies".
+parakeet-cuda = ["parakeet", "parakeet-rs/cuda", "ort/copy-dylibs"]
 vulkan = ["full", "whisper-rs/vulkan"]
 hipblas = ["full", "whisper-rs/hipblas"]
 openblas = ["full", "whisper-rs/openblas"]

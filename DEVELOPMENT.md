@@ -47,6 +47,15 @@ GPU backends are optional. Add their system packages before building with `--fea
 | CUDA | `cuda` | NVIDIA driver + [CUDA Toolkit](https://developer.nvidia.com/cuda-downloads) (`nvcc`) |
 | HipBLAS | `hipblas` | [ROCm](https://rocm.docs.amd.com/) (`rocminfo`) |
 | OpenBLAS | `openblas` | `libopenblas-dev` |
+| Parakeet on CUDA | `parakeet-cuda` | NVIDIA driver + [cuDNN 9 for CUDA 13](https://developer.nvidia.com/cudnn) at runtime (see below) |
+
+These backends accelerate whisper.cpp, except `parakeet-cuda`, which runs Parakeet's full-precision models on an NVIDIA GPU through ONNX Runtime's CUDA provider. It is opt-in and needs neither `nvcc` nor the `cuda` feature:
+
+- **cuDNN 9 for CUDA 13:** `libcudnn.so.9` must be on the loader path (system package, or `LD_LIBRARY_PATH`).
+- **Provider libraries beside the binary:** ONNX Runtime loads `libonnxruntime_providers_shared.so` and `libonnxruntime_providers_cuda.so` from the directory of the `voicsh` executable only; `LD_LIBRARY_PATH` does not find them. `cargo build --features parakeet-cuda` links them into `target/<profile>/` (symlinks into `~/.cache/ort.pyke.io`). `cargo install` does not install them: copy them next to `~/.cargo/bin/voicsh` yourself, e.g. `cp -L target/release/libonnxruntime_providers_{shared,cuda}.so ~/.cargo/bin/`.
+- **GPU memory:** `parakeet-tdt-0.6b-v3` takes about 3.5 GB.
+- **Which models:** int8 models (`parakeet-ultra-0.6b-int8`) stay on the CPU; the GPU does not speed them up. The speedup is measured for fp32 `parakeet-tdt-0.6b-v3`: several times faster than the CPU.
+- **Fallback:** if the provider or cuDNN cannot load, voicsh prints the cause on stderr once and runs Parakeet on the CPU. On success it prints `Parakeet runs on the GPU` once at load.
 
 ```bash
 # Vulkan (Intel/AMD/NVIDIA — Debian/Ubuntu):
@@ -77,7 +86,7 @@ Error correction (`error-correction`, `symspell`) is experimental and not part o
 
 ### Parakeet backend
 
-The `parakeet` feature (part of `full`) adds NVIDIA Parakeet TDT v3 and Parakeet Ultra. They run as ONNX models on the CPU through [parakeet-rs](https://crates.io/crates/parakeet-rs) and ONNX Runtime (`src/stt/parakeet.rs`). The catalog's `ModelBackend` decides which engine loads a model (`src/stt/loader.rs`). Whisper stays the default model.
+The `parakeet` feature (part of `full`) adds NVIDIA Parakeet TDT v3 and Parakeet Ultra. They run as ONNX models through [parakeet-rs](https://crates.io/crates/parakeet-rs) and ONNX Runtime (`src/stt/parakeet.rs`), on the CPU unless the opt-in `parakeet-cuda` feature puts full-precision models on an NVIDIA GPU (requirements: [GPU Backend Dependencies](#gpu-backend-dependencies)). The catalog's `ModelBackend` decides which engine loads a model (`src/stt/loader.rs`). Whisper stays the default model.
 
 ```bash
 voicsh models install parakeet-tdt-0.6b-v3   # or parakeet-ultra-0.6b-int8
@@ -104,6 +113,7 @@ voicsh config set stt.model parakeet-tdt-0.6b-v3
 cargo install --path=.                   # CPU only
 cargo install --features=cuda --path=.   # NVIDIA GPU
 cargo install --features=vulkan --path=. # Vulkan GPU
+cargo install --features=parakeet-cuda --path=.  # Parakeet on NVIDIA GPU, plus the provider libraries (GPU Backend Dependencies)
 ```
 
 Installs to `~/.cargo/bin/voicsh`.
