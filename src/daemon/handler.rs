@@ -92,22 +92,41 @@ impl DaemonCommandHandler {
         }
     }
 
-    /// Update a config field and emit a ConfigChanged event.
-    ///
-    /// Locks the config mutex, applies the mutation, drops the lock,
-    /// and emits a ConfigChanged event with the given key and value.
+    /// Apply a config change and emit a ConfigChanged event with `key` and
+    /// `value`; see [`Self::change_config`].
     async fn update_config<F>(&self, key: &str, value: String, mutate: F)
     where
-        F: FnOnce(&mut Config),
+        F: Fn(&mut Config),
     {
-        let mut config = self.state.config.lock().await;
-        mutate(&mut config);
-        drop(config);
+        self.change_config(mutate).await;
 
         self.state.emit(DaemonEvent::ConfigChanged {
             key: key.to_string(),
             value,
         });
+    }
+
+    /// Apply `mutate` to the live config and to the config file.
+    ///
+    /// The file gets only this change (see [`Config::update`]). The config
+    /// lock is held while saving so concurrent changes cannot overwrite each
+    /// other on disk. A failed save is reported and the live change kept.
+    async fn change_config<F>(&self, mutate: F)
+    where
+        F: Fn(&mut Config),
+    {
+        let mut config = self.state.config.lock().await;
+        mutate(&mut config);
+        if let Some(path) = &self.state.config_path
+            && let Err(e) = Config::update(path, &mutate)
+        {
+            eprintln!(
+                "voicsh: could not save setting to {}: {e}\n  \
+                 The change applies until the daemon restarts. Fix the file, \
+                 or set it with: voicsh config set <key> <value>",
+                path.display()
+            );
+        }
     }
 
     /// Start recording.
@@ -781,12 +800,12 @@ impl DaemonCommandHandler {
             vec![language.clone()]
         };
 
-        // Update config (for persistence and next recording)
+        // Update config (live for the next recording, and saved to the file)
         let lang = language.clone();
         let allowed = new_langs.clone();
         self.update_config("language", language, move |cfg| {
-            cfg.stt.language = lang;
-            cfg.stt.allowed_languages = allowed;
+            cfg.stt.language = lang.clone();
+            cfg.stt.allowed_languages = allowed.clone();
         })
         .await;
 
@@ -873,8 +892,8 @@ impl DaemonCommandHandler {
                 // stays alive via refcount until the pipeline finishes.
                 *self.state.transcriber.write().await = new_transcriber;
 
-                // Update config
-                self.state.config.lock().await.stt.model = model.clone();
+                self.change_config(|cfg| cfg.stt.model = model.clone())
+                    .await;
 
                 // Emit success events
                 self.state.emit(DaemonEvent::ModelLoaded {
@@ -979,7 +998,7 @@ impl DaemonCommandHandler {
 
         let m = model.clone();
         self.update_config("correction_model", model, move |cfg| {
-            cfg.transcription.error_correction.model = m;
+            cfg.transcription.error_correction.model = m.clone();
         })
         .await;
 
@@ -2773,6 +2792,101 @@ mod tests {
         assert_eq!(
             config.transcription.error_correction.model, "flan-t5-base",
             "Config should still have default model"
+        );
+    }
+
+    // Persistence of runtime settings to the daemon's config file
+
+    fn create_persisting_test_handler(
+        config: Config,
+        config_path: std::path::PathBuf,
+    ) -> DaemonCommandHandler {
+        let state = DaemonState::new(
+            config,
+            Arc::new(MockTranscriber::new("mock-test-model")),
+            #[cfg(feature = "portal")]
+            None,
+        )
+        .with_config_path(config_path);
+        DaemonCommandHandler::new(state, true, 0)
+    }
+
+    #[tokio::test]
+    async fn test_set_language_persists_to_config_file() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("config.toml");
+        let handler = create_persisting_test_handler(Config::default(), path.clone());
+
+        let response = handler.handle_set_language("de".to_string()).await;
+
+        assert_eq!(
+            response,
+            Response::Ok {
+                message: "Language updated".to_string()
+            }
+        );
+        let saved = Config::load(&path).expect("config file written");
+        assert_eq!(saved.stt.language, "de");
+        assert_eq!(saved.stt.allowed_languages, vec!["de".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn test_set_language_persists_only_the_changed_keys() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("config.toml");
+        let mut on_disk = Config::default();
+        on_disk.stt.model = "small".to_string();
+        on_disk.save(&path).expect("seed config file");
+        // The live config differs from the file, as after an environment override.
+        let mut live = on_disk.clone();
+        live.stt.model = "base.en".to_string();
+        let handler = create_persisting_test_handler(live, path.clone());
+
+        handler.handle_set_language("fr".to_string()).await;
+
+        let saved = Config::load(&path).expect("config file readable");
+        assert_eq!(saved.stt.language, "fr");
+        assert_eq!(saved.stt.model, "small", "live-only override must not leak");
+    }
+
+    #[tokio::test]
+    async fn test_set_error_correction_persists_to_config_file() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("config.toml");
+        let handler = create_persisting_test_handler(Config::default(), path.clone());
+
+        handler.handle_set_error_correction(false).await;
+        let saved = Config::load(&path).expect("config file written");
+        assert!(!saved.transcription.error_correction.enabled);
+
+        handler.handle_set_error_correction(true).await;
+        let saved = Config::load(&path).expect("config file written");
+        assert!(saved.transcription.error_correction.enabled);
+    }
+
+    #[tokio::test]
+    async fn test_set_language_save_failure_keeps_live_change() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let blocker = dir.path().join("not-a-dir");
+        std::fs::write(&blocker, "").expect("create blocker file");
+        let handler =
+            create_persisting_test_handler(Config::default(), blocker.join("config.toml"));
+
+        let response = handler.handle_set_language("de".to_string()).await;
+
+        assert_eq!(
+            response,
+            Response::Ok {
+                message: "Language updated".to_string()
+            }
+        );
+        let config = handler.state.config.lock().await;
+        assert_eq!(config.stt.language, "de");
+        assert_eq!(config.stt.allowed_languages, vec!["de".to_string()]);
+        drop(config);
+        assert_eq!(
+            *handler.state.allowed_languages.read().expect("lock"),
+            vec!["de".to_string()]
         );
     }
 

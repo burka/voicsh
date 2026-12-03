@@ -47,6 +47,9 @@ pub struct DaemonState {
     pub operation_busy: Arc<AtomicBool>,
     /// In-memory queue and subscription state for file transcription jobs.
     pub jobs: Arc<jobs::JobManager>,
+    /// Config file that runtime setting changes are saved to; `None` keeps
+    /// them in memory only.
+    pub config_path: Option<PathBuf>,
 }
 
 /// Detect GPU device name and memory from nvidia-smi.
@@ -121,7 +124,14 @@ impl DaemonState {
             min_confidence,
             operation_busy: Arc::new(AtomicBool::new(false)),
             jobs: Arc::new(jobs::JobManager::default()),
+            config_path: None,
         }
+    }
+
+    /// Save runtime setting changes to the config file at `path`.
+    pub fn with_config_path(mut self, path: PathBuf) -> Self {
+        self.config_path = Some(path);
+        self
     }
 
     /// Returns true if currently recording.
@@ -159,6 +169,7 @@ impl DaemonState {
 ///
 /// # Arguments
 /// * `config` - Configuration
+/// * `config_path` - Config file that runtime setting changes are saved to
 /// * `socket_path` - Path to Unix socket for IPC
 /// * `quiet` - Suppress status messages
 /// * `verbosity` - Verbosity level
@@ -168,6 +179,7 @@ impl DaemonState {
 /// Ok(()) on graceful shutdown, error otherwise
 pub async fn run_daemon(
     config: Config,
+    config_path: PathBuf,
     socket_path: Option<PathBuf>,
     quiet: bool,
     verbosity: u8,
@@ -211,7 +223,8 @@ pub async fn run_daemon(
         transcriber,
         #[cfg(feature = "portal")]
         portal,
-    );
+    )
+    .with_config_path(config_path);
 
     // Spawn bridge thread: crossbeam (pipeline OS threads) → tokio broadcast (follow clients)
     let bridge_event_rx = state.pipeline_event_rx.clone();

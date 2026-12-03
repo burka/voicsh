@@ -442,19 +442,30 @@ impl Config {
         Ok(())
     }
 
-    /// Load existing config from `path` (or defaults if missing), update
-    /// `stt.model` to `model`, and save back.
+    /// Load the config file at `path` as written (defaults if missing), apply
+    /// `mutate`, and save it back.
     ///
-    /// This is used by `voicsh init` to update just the model without
-    /// clobbering other user settings.
-    pub fn update_model(path: &Path, model: &str) -> crate::error::Result<()> {
-        let mut config = match Self::load(path) {
-            Ok(cfg) => cfg,
-            Err(crate::error::VoicshError::ConfigFileNotFound { .. }) => Self::default(),
-            Err(e) => return Err(e),
-        };
-        config.stt.model = model.to_string();
+    /// Only what `mutate` changes differs from the file: environment and
+    /// command-line overrides of a running process never reach it. A file
+    /// that fails to load is left untouched and its error returned.
+    pub fn update(path: &Path, mutate: impl FnOnce(&mut Config)) -> crate::error::Result<()> {
+        let mut config = Self::load_for_update(path)?;
+        mutate(&mut config);
         config.save(path)
+    }
+
+    /// Set `stt.model` in the config file at `path`; see [`Config::update`].
+    pub fn update_model(path: &Path, model: &str) -> crate::error::Result<()> {
+        Self::update(path, |config| config.stt.model = model.to_string())
+    }
+
+    /// The config file at `path` for a read-modify-write: defaults when the
+    /// file is missing, the load error otherwise.
+    fn load_for_update(path: &Path) -> crate::error::Result<Self> {
+        match Self::load(path) {
+            Err(crate::error::VoicshError::ConfigFileNotFound { .. }) => Ok(Self::default()),
+            loaded => loaded,
+        }
     }
 
     /// Get a config value by dotted path (e.g. "stt.model").
@@ -473,11 +484,7 @@ impl Config {
     /// Loads the existing config (or defaults), sets the value, validates
     /// by deserializing back, then saves.
     pub fn set_value_by_path(path: &Path, key: &str, value_str: &str) -> crate::error::Result<()> {
-        let config = match Self::load(path) {
-            Ok(cfg) => cfg,
-            Err(crate::error::VoicshError::ConfigFileNotFound { .. }) => Self::default(),
-            Err(e) => return Err(e),
-        };
+        let config = Self::load_for_update(path)?;
 
         let mut root = toml::Value::try_from(&config).map_err(|e| {
             crate::error::VoicshError::ConfigSerialize {
@@ -1813,6 +1820,65 @@ mod tests {
         let reloaded = Config::load(&path).unwrap();
         assert_eq!(reloaded.stt.model, "small.en");
         assert_eq!(reloaded.stt.language, "system"); // default
+    }
+
+    #[test]
+    fn test_update_applies_mutation_and_preserves_other_settings() {
+        let on_disk = Config {
+            stt: SttConfig {
+                model: "small".to_string(),
+                language: "system".to_string(),
+                ..SttConfig::default()
+            },
+            ..Config::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        on_disk.save(&path).unwrap();
+
+        Config::update(&path, |config| {
+            config.stt.language = "de".to_string();
+            config.stt.allowed_languages = vec!["de".to_string()];
+        })
+        .unwrap();
+
+        let reloaded = Config::load(&path).unwrap();
+        assert_eq!(reloaded.stt.language, "de");
+        assert_eq!(reloaded.stt.allowed_languages, vec!["de".to_string()]);
+        assert_eq!(reloaded.stt.model, "small"); // preserved
+    }
+
+    #[test]
+    fn test_update_leaves_unparsable_file_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let broken = "[stt\nmodel = ";
+        fs::write(&path, broken).unwrap();
+
+        let result = Config::update(&path, |config| config.stt.model = "small".to_string());
+
+        match result {
+            Err(crate::error::VoicshError::Config(_)) => {}
+            other => panic!("Expected TOML parse error, got: {other:?}"),
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), broken);
+    }
+
+    #[test]
+    fn test_update_fails_when_parent_is_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("not-a-dir");
+        fs::write(&blocker, "").unwrap();
+        let path = blocker.join("config.toml");
+
+        let result = Config::update(&path, |config| config.stt.model = "small".to_string());
+
+        match result {
+            Err(crate::error::VoicshError::Io(e)) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::NotADirectory);
+            }
+            other => panic!("Expected NotADirectory I/O error, got: {other:?}"),
+        }
     }
 
     #[test]
