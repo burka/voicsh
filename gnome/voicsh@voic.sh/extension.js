@@ -53,6 +53,42 @@ function statusMessage(state, serviceInstalled) {
     }
 }
 
+/**
+ * Absolute path of the voicsh binary, read from the installed systemd unit's
+ * `ExecStart=<abs path> daemon` (written by `voicsh install-service`).
+ * The daemon's `daemon_info` event carries only the binary's basename, and a
+ * terminal spawned by GNOME Shell has no ~/.cargo/bin on PATH, so a bare
+ * `voicsh` is not reliable. `null` when no unit is installed.
+ */
+function installedBinaryPath() {
+    const unit = GLib.build_filenamev([
+        GLib.get_user_config_dir(), 'systemd', 'user', SERVICE_NAME,
+    ]);
+    try {
+        const keyFile = new GLib.KeyFile();
+        keyFile.load_from_file(unit, GLib.KeyFileFlags.NONE);
+        const execStart = keyFile.get_string('Service', 'ExecStart');
+        const bin = execStart.replace(/ daemon$/, '');
+        return GLib.path_is_absolute(bin) ? bin : null;
+    } catch (e) {
+        return null;
+    }
+}
+
+/**
+ * argv that runs `<bin> follow` inside a terminal and waits for Enter. The
+ * binary path is a positional argument of the inner shell (`$0`), so it
+ * needs no quoting.
+ */
+function debugLogArgv(terminalArgv, bin) {
+    return [
+        ...terminalArgv,
+        'bash', '-c', '"$0" follow; read -p "Press Enter to close..."', bin,
+    ];
+}
+
+const DEBUG_TERMINALS = [['gnome-terminal', '--'], ['xterm', '-e']];
+
 const FOCUSED_WINDOW_IFACE = `
 <node>
   <interface name="org.gnome.Shell.Extensions.voicsh">
@@ -104,7 +140,6 @@ export default class VoicshExtension extends Extension {
         this._followConnection = null;
         this._followReader = null;
         this._followCancellable = null;
-        this._binaryPath = null;
         this._followBackoff = 1;
         this._reconnectId = null;
         this._pulseId = null;
@@ -167,25 +202,7 @@ export default class VoicshExtension extends Extension {
         this._controlsSection.addMenuItem(this._restartItem);
 
         this._debugItem = new PopupMenu.PopupMenuItem('Open Debug Log');
-        this._debugItem.connect('activate', () => {
-            const bin = GLib.shell_quote(this._binaryPath || 'voicsh');
-            // Launch terminal with voicsh follow for live debugging
-            try {
-                GLib.spawn_command_line_async(
-                    `gnome-terminal -- bash -c "${bin} follow; read -p 'Press Enter to close...'"`,
-                );
-            } catch (e) {
-                // Try alternative terminals
-                try {
-                    GLib.spawn_command_line_async(
-                        `xterm -e "${bin} follow; read -p 'Press Enter to close...'"`,
-                    );
-                } catch (e2) {
-                    // Fallback: just try to open voicsh follow
-                    GLib.spawn_command_line_async(`${bin} follow`);
-                }
-            }
-        });
+        this._debugItem.connect('activate', () => this._openDebugLog());
         this._controlsSection.addMenuItem(this._debugItem);
 
         this._languageMenu = new PopupMenu.PopupSubMenuMenuItem('Language: —');
@@ -409,7 +426,6 @@ export default class VoicshExtension extends Extension {
                 Main.notify(`voicsh: model ${event.model} unavailable`, event.error);
                 break;
             case 'daemon_info':
-                this._binaryPath = event.binary_path || null;
                 this._daemonVersion = event.version || null;
                 this._updateVersionLabel();
                 break;
@@ -417,6 +433,22 @@ export default class VoicshExtension extends Extension {
                 // ignore
                 break;
         }
+    }
+
+    _openDebugLog() {
+        const bin = installedBinaryPath() || 'voicsh';
+        for (const terminal of DEBUG_TERMINALS) {
+            try {
+                GLib.spawn_async(
+                    null, debugLogArgv(terminal, bin), null,
+                    GLib.SpawnFlags.SEARCH_PATH, null,
+                );
+                return;
+            } catch (e) {
+                // terminal not installed: try the next one
+            }
+        }
+        Main.notify('voicsh', `No terminal found. Run in one: ${bin} follow`);
     }
 
     _closeFollow() {
@@ -456,7 +488,6 @@ export default class VoicshExtension extends Extension {
         this._recording = false;
         this._modelName = null;
         this._language = null;
-        this._binaryPath = null;
         this._daemonVersion = null;
         this._finishModelLoad();
         if (this._indicator) this._correctionMenu.visible = false;
