@@ -93,11 +93,16 @@ pub enum CorrectionBackend {
     Hybrid,
 }
 
+/// Whether any error-correction backend is compiled in; the default for
+/// `ErrorCorrectionConfig::enabled`, so default builds stay silent.
+const CORRECTION_COMPILED_IN: bool = cfg!(any(feature = "error-correction", feature = "symspell"));
+
 /// Error correction configuration.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ErrorCorrectionConfig {
-    /// Enable post-ASR error correction.
+    /// Enable post-ASR error correction (default: on only when a correction
+    /// backend is compiled in; an explicit `true` without one logs a warning).
     pub enabled: bool,
     /// Backend to use for correction
     pub backend: CorrectionBackend,
@@ -118,7 +123,7 @@ pub struct ErrorCorrectionConfig {
 impl Default for ErrorCorrectionConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: CORRECTION_COMPILED_IN,
             backend: CorrectionBackend::Hybrid,
             model: "flan-t5-base".to_string(),
             confidence_threshold: 0.65,
@@ -670,7 +675,7 @@ impl Config {
         out.push('\n');
 
         out.push_str("[transcription.error_correction]\n");
-        out.push_str("# enabled = true  # Post-ASR error correction\n");
+        out.push_str("# enabled = true  # Post-ASR error correction (default: on only when built with error-correction or symspell)\n");
         out.push_str("# backend = \"hybrid\"  # Backend: t5 (English, neural), symspell (multi-language, dictionary), hybrid (t5 for en, symspell for others)\n");
         out.push_str("# model = \"flan-t5-base\"  # T5 model (only used when backend = \"t5\" or \"hybrid\")\n");
         out.push_str(
@@ -2361,10 +2366,21 @@ mod tests {
 
     // ── Error correction config tests ─────────────────────────────────
 
+    #[cfg(any(feature = "error-correction", feature = "symspell"))]
+    #[test]
+    fn test_error_correction_enabled_by_default_with_backend() {
+        assert_eq!(ErrorCorrectionConfig::default().enabled, true);
+    }
+
+    #[cfg(not(any(feature = "error-correction", feature = "symspell")))]
+    #[test]
+    fn test_error_correction_disabled_by_default_without_backend() {
+        assert_eq!(ErrorCorrectionConfig::default().enabled, false);
+    }
+
     #[test]
     fn test_error_correction_config_defaults() {
         let config = ErrorCorrectionConfig::default();
-        assert!(config.enabled, "Should be enabled by default");
         assert_eq!(config.backend, CorrectionBackend::Hybrid);
         assert_eq!(config.model, "flan-t5-base");
         assert_eq!(config.confidence_threshold, 0.65);
@@ -2411,7 +2427,10 @@ mod tests {
         temp_file.write_all(toml_content.as_bytes()).unwrap();
 
         let config = Config::load(temp_file.path()).unwrap();
-        assert!(config.transcription.error_correction.enabled);
+        assert_eq!(
+            config.transcription.error_correction.enabled,
+            cfg!(any(feature = "symspell", feature = "error-correction"))
+        );
         assert_eq!(
             config.transcription.error_correction.backend,
             CorrectionBackend::Hybrid
@@ -2429,7 +2448,10 @@ mod tests {
         let enabled = config
             .get_value_by_path("transcription.error_correction.enabled")
             .unwrap();
-        assert_eq!(enabled, "true");
+        assert_eq!(
+            enabled,
+            cfg!(any(feature = "symspell", feature = "error-correction")).to_string()
+        );
 
         let model = config
             .get_value_by_path("transcription.error_correction.model")

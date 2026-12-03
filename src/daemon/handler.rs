@@ -1575,9 +1575,10 @@ mod tests {
                 assert!(!backend.is_empty(), "Backend should not be empty");
                 // device may be None in test environment
                 let _ = device;
-                assert!(
+                assert_eq!(
                     error_correction_enabled,
-                    "Error correction should be enabled by default"
+                    cfg!(any(feature = "symspell", feature = "error-correction")),
+                    "Error correction defaults to on only when a backend is compiled in"
                 );
                 assert_eq!(
                     error_correction_model,
@@ -2032,7 +2033,10 @@ mod tests {
                 );
                 assert!(!daemon_version.is_empty(), "Version should not be empty");
                 assert!(!backend.is_empty(), "Backend should not be empty");
-                assert!(error_correction_enabled);
+                assert_eq!(
+                    error_correction_enabled,
+                    cfg!(any(feature = "symspell", feature = "error-correction"))
+                );
                 assert_eq!(error_correction_model, Some("flan-t5-base".to_string()));
                 assert_eq!(error_correction_backend, Some("hybrid".to_string()));
                 assert_eq!(dictionary_language, Some("auto".to_string()));
@@ -2863,7 +2867,11 @@ mod tests {
             } => {
                 assert_eq!(models.len(), 3, "Should have 3 correction models");
                 assert_eq!(current, "flan-t5-base", "Default should be flan-t5-base");
-                assert!(enabled, "Should be enabled by default");
+                assert_eq!(
+                    enabled,
+                    cfg!(any(feature = "symspell", feature = "error-correction")),
+                    "Enabled by default only when a backend is compiled in"
+                );
                 assert_eq!(backend.as_deref(), Some("hybrid"));
                 assert_eq!(
                     supported,
@@ -2903,9 +2911,10 @@ mod tests {
                 dictionary_language,
                 ..
             } => {
-                assert!(
+                assert_eq!(
                     error_correction_enabled,
-                    "Status should show correction enabled by default"
+                    cfg!(any(feature = "symspell", feature = "error-correction")),
+                    "Status shows correction on by default only when a backend is compiled in"
                 );
                 assert_eq!(
                     error_correction_model,
