@@ -38,7 +38,7 @@ pub struct WhisperConfig {
     pub model_path: PathBuf,
     /// Language code (e.g., "en", "es", "fr")
     pub language: String,
-    /// Number of threads for inference (None = auto-detect)
+    /// Number of threads for inference (None = auto: `compute_default_threads`)
     pub threads: Option<usize>,
     /// Whether to use GPU acceleration (default: true)
     pub use_gpu: bool,
@@ -281,10 +281,10 @@ impl Transcriber for WhisperTranscriber {
             params.set_language(Some(&self.config.language));
         }
 
-        // Set number of threads if specified
-        if let Some(threads) = self.config.threads {
-            params.set_n_threads(threads as i32);
-        }
+        let available = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        params.set_n_threads(resolve_threads(self.config.threads, available) as i32);
 
         // Disable printing to stdout/stderr
         params.set_print_special(false);
@@ -408,9 +408,78 @@ impl Transcriber for WhisperTranscriber {
     }
 }
 
+/// Compute default thread count for whisper inference.
+///
+/// Uses most available threads while leaving headroom for the OS:
+/// `min(cpu_threads, max(4, floor((cpu_threads - 1) * 0.9)))`
+///
+/// This is the default for Whisper when `WhisperConfig::threads` is `None`, and avoids whisper.cpp's conservative default of `min(4, n_processors)`.
+pub fn compute_default_threads(cpu_threads: usize) -> usize {
+    let headroom = ((cpu_threads.saturating_sub(1) as f64) * 0.9).floor() as usize;
+    cpu_threads.min(headroom.max(4))
+}
+
+/// Resolve the inference thread count: an explicit setting wins, otherwise
+/// [`compute_default_threads`] over the available parallelism.
+pub fn resolve_threads(configured: Option<usize>, available: usize) -> usize {
+    configured.unwrap_or_else(|| compute_default_threads(available))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compute_default_threads_single_core() {
+        // min(1, max(4, 0*0.9)) = min(1, 4) = 1
+        assert_eq!(compute_default_threads(1), 1);
+    }
+
+    #[test]
+    fn compute_default_threads_two_cores() {
+        // min(2, max(4, 1*0.9)) = min(2, 4) = 2
+        assert_eq!(compute_default_threads(2), 2);
+    }
+
+    #[test]
+    fn compute_default_threads_four_cores() {
+        // min(4, max(4, 3*0.9=2)) = min(4, 4) = 4
+        assert_eq!(compute_default_threads(4), 4);
+    }
+
+    #[test]
+    fn compute_default_threads_eight_cores() {
+        // min(8, max(4, 7*0.9=6)) = min(8, 6) = 6
+        assert_eq!(compute_default_threads(8), 6);
+    }
+
+    #[test]
+    fn compute_default_threads_twenty_cores() {
+        // min(20, max(4, 19*0.9=17)) = min(20, 17) = 17
+        assert_eq!(compute_default_threads(20), 17);
+    }
+
+    #[test]
+    fn compute_default_threads_zero() {
+        // Edge case: 0 threads (shouldn't happen, but be safe)
+        // min(0, max(4, 0*0.9=0)) = min(0, 4) = 0
+        assert_eq!(compute_default_threads(0), 0);
+    }
+
+    #[test]
+    fn resolve_threads_explicit_wins() {
+        assert_eq!(resolve_threads(Some(3), 32), 3);
+    }
+
+    #[test]
+    fn resolve_threads_auto_many_cores() {
+        assert_eq!(resolve_threads(None, 32), 27);
+    }
+
+    #[test]
+    fn resolve_threads_auto_two_cores() {
+        assert_eq!(resolve_threads(None, 2), 2);
+    }
     use crate::stt::test_models::{fast_whisper_model, language_for_model};
     use std::sync::OnceLock;
     use tempfile::NamedTempFile;

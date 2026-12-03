@@ -759,10 +759,11 @@ async fn handle_benchmark_command(
     threads_override: Option<usize>,
 ) -> Result<()> {
     use voicsh::benchmark::{
-        BenchmarkReport, ResourceMonitor, SystemInfo, benchmark_model, compute_default_threads,
-        load_wav_file, print_guidance, print_json_report, print_results,
+        BenchmarkReport, ResourceMonitor, SystemInfo, benchmark_model, load_wav_file,
+        print_guidance, print_json_report, print_results,
     };
     use voicsh::models::download::list_installed_models;
+    use voicsh::stt::whisper::compute_default_threads;
 
     let wav_file = audio.to_string_lossy().to_string();
 
