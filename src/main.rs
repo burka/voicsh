@@ -84,7 +84,16 @@ async fn main() -> Result<()> {
         Some(voicsh::cli::Commands::Daemon { socket }) => {
             let mut config = load_config(cli.config.as_deref())?;
             config.resolve_system_language();
-            run_daemon(config, socket, cli.quiet, cli.verbose, cli.no_download).await?;
+            let config_path = config_file_path(cli.config.as_deref());
+            run_daemon(
+                config,
+                config_path,
+                socket,
+                cli.quiet,
+                cli.verbose,
+                cli.no_download,
+            )
+            .await?;
         }
         Some(voicsh::cli::Commands::Start { socket }) => {
             handle_ipc_command(socket, Command::Start).await?;
@@ -185,6 +194,13 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// Config file in use: `--config` if given, else the default path.
+fn config_file_path(custom_path: Option<&std::path::Path>) -> std::path::PathBuf {
+    custom_path
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(Config::default_path)
+}
+
 /// Load configuration from file or use defaults.
 ///
 /// Priority order:
@@ -282,9 +298,7 @@ async fn handle_models_command(
                 std::process::exit(1);
             }
 
-            let config_path = custom_path
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(Config::default_path);
+            let config_path = config_file_path(custom_path);
             Config::update_model(&config_path, resolved)?;
             println!("Default model set to '{resolved}'");
 
@@ -311,9 +325,7 @@ fn handle_config_command(
     action: ConfigAction,
     custom_path: Option<&std::path::Path>,
 ) -> Result<()> {
-    let config_path = custom_path
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(Config::default_path);
+    let config_path = config_file_path(custom_path);
 
     match action {
         ConfigAction::Get { key } => {

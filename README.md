@@ -124,6 +124,8 @@ voicsh config set stt.model small.en
 
 Config file: `~/.config/voicsh/config.toml`. Environment overrides: `VOICSH_MODEL`, `VOICSH_LANGUAGE`, `VOICSH_BACKEND`.
 
+Settings changed in a running daemon (panel menu or IPC: language, model, error correction, correction model) are saved to the config file the daemon loaded (`--config` or the default), so they survive a restart. Only the changed setting differs afterwards; environment overrides stay out of the file. Like `voicsh config set`, saving rewrites the file without its comments.
+
 ## Shell integration
 
 **GNOME extension** — panel indicator with recording state, model info, and Super+Alt+V toggle:
