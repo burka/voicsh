@@ -179,6 +179,15 @@ Good for: icon states, menu rendering, styles, IPC (socket connect, toggle, stat
 
 **Requirements**: `gnome-shell`, `glib-compile-schemas`, and on GNOME 49+ also `mutter-dev-bin` (`sudo apt install mutter-dev-bin`). Uses `--devkit` on GNOME 49+, `--nested` on 45-48.
 
+### Indicator Scenarios (headless, automated)
+
+`test-containers/gnome/session.sh` walks the indicator through its states (`indicatorState` in `extension.js`) against a fake daemon and the real `voicsh uninstall-gnome-extension`, inside a sandboxed headless GNOME Shell. Two runners provide that shell:
+
+- `test-containers/gnome-test-local.sh` uses this host's `gnome-shell`, no Docker. Use it while changing the extension or the uninstall flow.
+- `test-containers/gnome-test.sh` uses a Docker GNOME image (`GNOME_TEST_IMAGE`). Use it without a local GNOME or to check another GNOME release; the voicsh binary must run on the image's glibc.
+
+Both write screenshots and logs to `test-containers/gnome-output/`. The script headers give usage and what the sandbox isolates.
+
 ### Testing Against a Nested Session
 
 voicsh respects an explicitly set, reachable `DBUS_SESSION_BUS_ADDRESS` (e.g. from `dbus-run-session`) and only looks up the host `gnome-shell` when it is unset or stale. Set `XDG_CACHE_HOME` to a scratch directory so the portal restore token (rewritten on every start) of your real session is untouched.
